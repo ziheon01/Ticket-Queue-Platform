@@ -12,7 +12,9 @@ import pino from 'pino';
 import app from '../../src/index';
 import { prisma } from '../../src/utils/prisma';
 import { redis } from '../../src/utils/redis';
+import * as reservationRepo from '../../src/repositories/reservation.repository';
 import { stockKey, lockKey } from '../../src/repositories/reservation.repository';
+import { completeReservation } from '../../src/services/reservation.service';
 import { admittedKey } from '../../src/repositories/queue.repository';
 import {
   expireReservation,
@@ -107,8 +109,10 @@ afterAll(async () => {
   await cleanDb();
   const zoneKeys = await redis.keys('zone:*');
   const queueKeys = await redis.keys('queue:*');
+  const holdKeys = await redis.keys('reservation:*:hold');
   if (zoneKeys.length > 0) await redis.del(...zoneKeys);
   if (queueKeys.length > 0) await redis.del(...queueKeys);
+  if (holdKeys.length > 0) await redis.del(...holdKeys);
   await closeTestConnections();
 });
 
@@ -533,7 +537,7 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
 // ──────────────────────────────────────────
 
 describe('결제 레코드가 없는 PENDING 예매의 상태 전이', () => {
-  /** Payment 없이 PENDING 예매만 만든다 (createReservation이 createPayment 전에 멈춘 상태를 재현) */
+  /** Payment 없이 PENDING 예매만 만든다 (방어 경로: 현재 createReservation은 Payment를 행과 함께 생성하므로 정상 흐름에선 생기지 않음) */
   async function createPendingWithoutPayment(zoneId: string): Promise<string> {
     const r = await prisma.reservation.create({
       data: { userId, concertZoneId: zoneId, quantity: QTY, totalPrice: PRICE * QTY, status: 'PENDING' },
@@ -864,5 +868,120 @@ describe('AC24: Authorization 헤더 로그 미기록', () => {
     expect(requestLogs.length).toBeGreaterThan(0); // pino-http 요청 로그가 실제로 캡처됐는지
     expect(capture.lines.filter((l) => l.includes(userToken))).toEqual([]);
     expect(requestLogs.some((l) => l.includes('"authorization":"[Redacted]"'))).toBe(true);
+  });
+});
+
+// ──────────────────────────────────────────
+// 11. 리뷰 반영: 예매 생성 도중(Redis 선점 전) 들어온 취소
+//   createReservation은 PENDING 행을 먼저 만들고 그 뒤에 Redis 재고를 선점한다.
+//   그 사이 상태를 DB에 직접 만들어(선점 전 PENDING 행: Redis 차감·lock 없음) 결정적으로 재현한다.
+// ──────────────────────────────────────────
+
+describe('리뷰 반영: Redis 선점 전 PENDING 예매에 취소', () => {
+  /** createReservation이 행만 만들고 preemptStock은 아직 실행하지 않은 상태 */
+  async function createRowBeforePreempt(zoneId: string): Promise<string> {
+    const r = await prisma.reservation.create({
+      data: { userId, concertZoneId: zoneId, quantity: QTY, totalPrice: PRICE * QTY, status: 'PENDING' },
+    });
+    return r.id;
+  }
+
+  it('R1: 선점 전 예매 취소 → 받은 적 없는 재고를 돌려주지 않음 (Redis 재고 불변, 불변식 유지)', async () => {
+    const zoneId = await createZone('R1');
+    // 불변식 기준값은 행 생성 전에 잰다 (선점 전 PENDING 행은 그 자체로 일시적 불일치 상태)
+    const gapBefore = await invariantGap(zoneId);
+    const id = await createRowBeforePreempt(zoneId);
+    const stockBefore = Number(await redis.get(stockKey(zoneId)));
+
+    const res = await sendCancel(id);
+
+    expect(res.status).toBe(200);
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('CANCELLED');
+    expect(Number(await redis.get(stockKey(zoneId)))).toBe(stockBefore);
+    expect(await invariantGap(zoneId)).toBe(gapBefore);
+  });
+
+  it('R1b: 같은 사용자·구역의 다른 PENDING 예매가 잡은 lock을 지우지 않음', async () => {
+    const zoneId = await createZone('R1b');
+    const holderId = await createPending(zoneId); // 실제 선점: lock 값 = holderId
+    const id = await createRowBeforePreempt(zoneId);
+    const stockBefore = Number(await redis.get(stockKey(zoneId)));
+
+    const res = await sendCancel(id);
+
+    expect(res.status).toBe(200);
+    expect(await redis.get(lockKey(zoneId, userId))).toBe(holderId);
+    expect(Number(await redis.get(stockKey(zoneId)))).toBe(stockBefore);
+  });
+});
+
+describe('리뷰 반영: 취소가 끼어든 뒤 예매 생성의 나머지 단계가 이어지는 경우', () => {
+  it('R2: 행 생성 → 취소 → 선점 이후 단계 실행 → 201 대신 409, 재고 누수 없음, lock 남지 않음', async () => {
+    const zoneId = await createZone('R2');
+    const zone = await prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } });
+    const input = { concertZoneId: zoneId, quantity: QTY };
+    const totalPrice = zone.price * QTY;
+    const stockBefore = Number(await redis.get(stockKey(zoneId)));
+    const gapBefore = await invariantGap(zoneId);
+
+    // 1) createReservation의 첫 단계와 똑같이 예매 행 생성 (실제 repository 함수 사용)
+    await redis.del(lockKey(zoneId, userId));
+    await redis.set(admittedKey(concertId, userId), '1', 'EX', 300);
+    const reservation = await reservationRepo.createReservation(userId, input, totalPrice);
+    // 2) 선점 전에 사용자가 취소
+    expect((await sendCancel(reservation.id)).status).toBe(200);
+    // 3) createReservation의 나머지 단계가 이어서 실행됨
+    const outcome = await completeReservation({
+      reservationId: reservation.id,
+      userId,
+      concertId,
+      input,
+      totalPrice,
+    }).then(
+      (value) => ({ ok: true as const, value }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+
+    expect(outcome.ok).toBe(false); // 취소된 예매에 201(성공 응답)이 나가면 안 됨
+    if (!outcome.ok) expect(outcome.err).toMatchObject({ statusCode: 409 });
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id: reservation.id } })).status).toBe('CANCELLED');
+    const payment = await prisma.payment.findUnique({ where: { reservationId: reservation.id } });
+    expect(payment?.status ?? null).not.toBe('READY'); // 취소된 예매에 결제 대기 레코드가 생기면 안 됨
+    expect(Number(await redis.get(stockKey(zoneId)))).toBe(stockBefore); // 선점한 재고는 돌려받음
+    expect(await redis.get(lockKey(zoneId, userId))).toBeNull();
+    expect(await invariantGap(zoneId)).toBe(gapBefore);
+  });
+});
+
+describe('리뷰 반영: DONE 확정 후 lock 정리 실패', () => {
+  it('L1: 확정 후 Redis lock 정리만 실패해도 200, 확정 유지, logger.warn에 reservationId', async () => {
+    const zoneId = await createZone('L1');
+    const id = await createPending(zoneId);
+    const warnSpy = jest.spyOn(logger, 'warn');
+
+    // 장애 주입 범위: "확정 후 lock 정리" 호출 하나만 실패시키고 나머지 Redis 호출은 원래대로 통과
+    //   - 수정 후: 확정 Lua 스크립트(본문에 '-- commit-stock' 표식) 실행
+    //   - 수정 전: 이 예매 lock 키에 대한 DEL
+    const originalEval = redis.eval.bind(redis) as (...a: unknown[]) => Promise<unknown>;
+    const originalDel = redis.del.bind(redis) as (...a: unknown[]) => Promise<number>;
+    const evalSpy = jest.spyOn(redis, 'eval').mockImplementation(((...args: unknown[]) => {
+      if (typeof args[0] === 'string' && args[0].includes('-- commit-stock')) {
+        return Promise.reject(new Error('주입된 확정 스크립트 실패'));
+      }
+      return originalEval(...args);
+    }) as typeof redis.eval);
+    const delSpy = jest.spyOn(redis, 'del').mockImplementation(((...args: unknown[]) => {
+      if (args[0] === lockKey(zoneId, userId)) return Promise.reject(new Error('주입된 lock 삭제 실패'));
+      return originalDel(...args);
+    }) as typeof redis.del);
+
+    const res = await sendWebhook(id, 'DONE', 'pk_l1');
+    evalSpy.mockRestore();
+    delSpy.mockRestore();
+
+    expect(res.status).toBe(200);
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('CONFIRMED');
+    expect((await prisma.payment.findUniqueOrThrow({ where: { reservationId: id } })).status).toBe('DONE');
+    expect(warnSpy).toHaveBeenCalledWith(expect.objectContaining({ reservationId: id }), expect.any(String));
   });
 });

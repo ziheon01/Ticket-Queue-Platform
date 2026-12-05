@@ -26,59 +26,115 @@ export async function createReservation(userId: string, input: CreateReservation
   // DB에 reservation 레코드 먼저 생성 (Lua 스크립트에서 reservationId 필요)
   const reservation = await reservationRepo.createReservation(userId, input, totalPrice);
 
-  // Lua 스크립트: 재고 확인 + 차감 + lock 설정 원자 처리
+  return completeReservation({
+    reservationId: reservation.id,
+    userId,
+    concertId: zone.concertId,
+    input,
+    totalPrice,
+  });
+}
+
+export interface CompleteReservationParams {
+  reservationId: string;
+  userId: string;
+  concertId: string;
+  input: CreateReservationInput;
+  totalPrice: number;
+}
+
+/**
+ * 예매 행(+ 결제 레코드) 생성 이후 단계: Redis 선점 → 만료 job → 상태 재확인 후 응답
+ * (createReservation에서 분리 — 생성 도중 끼어든 취소를 테스트에서 결정적으로 재현하기 위함)
+ *
+ * 생성 도중 취소/실패 webhook이 끼어들어도
+ * - 선점 전에 끼어든 취소: 선점 기록(hold)이 없어 재고를 늘리지 않음
+ * - 선점 후에 끼어든 취소: hold 기준으로 정확히 1회 복구 (어느 쪽이 먼저 호출하든)
+ * - 마지막에 상태를 다시 읽어 PENDING이 아니면 정산 후 409 → 취소된 예매에 201이 나가지 않음
+ */
+export async function completeReservation(params: CompleteReservationParams) {
+  const { reservationId, userId, concertId, input, totalPrice } = params;
+
+  // Lua 스크립트: 재고 확인 + 차감 + lock 설정 + 선점 기록 원자 처리
   const result = await reservationRepo.preemptStock(
     input.concertZoneId,
     userId,
     input.quantity,
     LOCK_TTL,
-    reservation.id,
+    reservationId,
   );
 
-  if (result === -1) {
-    // 재고 부족 → DB 롤백 + admitted 키 삭제 (입장 슬롯 소진)
-    await reservationRepo.updateReservationStatus(reservation.id, 'CANCELLED');
-    await deleteAdmittedKey(zone.concertId, userId);
-    throw new AppError(409, '해당 구역의 재고가 부족합니다');
-  }
-
-  if (result === -2) {
-    // 이미 선점 중 → DB 롤백 + admitted 키 삭제 (입장 슬롯 소진)
-    await reservationRepo.updateReservationStatus(reservation.id, 'CANCELLED');
-    await deleteAdmittedKey(zone.concertId, userId);
-    throw new AppError(409, '이미 진행 중인 예매가 있습니다');
+  if (result === -1 || result === -2) {
+    // 재고 부족 / 이미 선점 중 → 조건부 롤백 (이미 다른 경로로 전이됐으면 그대로 둠) + 입장 슬롯 소진
+    await reservationRepo.transitionFromPending(reservationId, { to: 'CANCELLED', paymentStatus: 'CANCELLED' });
+    await deleteAdmittedKey(concertId, userId);
+    throw new AppError(409, result === -1 ? '해당 구역의 재고가 부족합니다' : '이미 진행 중인 예매가 있습니다');
   }
 
   // preemptStock 성공 이후 구간: 실패 시 재고 유실 방지를 위해 전체를 try/catch로 감싼다
   try {
-    // BullMQ 만료 delayed job 등록 (5분) — 안전망을 위험 구간(결제 레코드 생성)보다 먼저 켠다
+    // BullMQ 만료 delayed job 등록 (5분)
     await addReservationExpiryJob({
-      reservationId: reservation.id,
+      reservationId,
       concertZoneId: input.concertZoneId,
       userId,
-      concertId: zone.concertId,
+      concertId,
       quantity: input.quantity,
     });
 
-    // 결제 레코드 생성
-    await reservationRepo.createPayment(reservation.id, totalPrice);
-
     // admitted 키 삭제 (이중 예매 방지)
-    await deleteAdmittedKey(zone.concertId, userId);
-
-    return { reservationId: reservation.id, totalPrice, remainSeconds: LOCK_TTL };
+    await deleteAdmittedKey(concertId, userId);
   } catch (err) {
     try {
-      await reservationRepo.releaseStock(input.concertZoneId, userId, input.quantity);
-      await reservationRepo.updateReservationStatus(reservation.id, 'CANCELLED');
+      // 조건부 롤백: 이긴 경우에만 재고 복구. 졌으면(확정/취소가 먼저) 그 상태에 맞게 정산
+      const rolledBack = await reservationRepo.transitionFromPending(reservationId, {
+        to: 'CANCELLED',
+        paymentStatus: 'CANCELLED',
+      });
+      if (rolledBack) {
+        await reservationRepo.releaseStock(input.concertZoneId, userId, reservationId);
+        await removeReservationExpiryJobs(reservationId);
+      } else {
+        await settleNonPending(reservationId, input.concertZoneId, userId);
+      }
     } catch (releaseErr) {
       logger.error(
-        { err: releaseErr, reservationId: reservation.id, concertZoneId: input.concertZoneId, userId },
-        '[createReservation] preemptStock 이후 실패 처리 중 releaseStock/상태 롤백 실패 — 재고 유실 가능성',
+        { err: releaseErr, reservationId, concertZoneId: input.concertZoneId, userId },
+        '[createReservation] preemptStock 이후 실패 처리 중 재고 복구/상태 롤백 실패 — 재고 유실 가능성',
       );
     }
     throw err;
   }
+
+  // 생성 도중 취소·실패 webhook 등으로 이미 다른 상태가 됐는지 마지막에 확인
+  const settled = await settleNonPending(reservationId, input.concertZoneId, userId);
+  if (settled === 'CANCELLED' || settled === 'EXPIRED') {
+    throw new AppError(409, '예매가 처리 도중 취소되었습니다');
+  }
+
+  return { reservationId, totalPrice, remainSeconds: LOCK_TTL };
+}
+
+/**
+ * 예매가 PENDING이 아니면 현재 상태에 맞게 Redis를 정산한다 (hold 기준이라 다른 경로와 중복돼도 1회만 반영)
+ * - CANCELLED/EXPIRED: 선점 재고 복구 + 만료 job 제거
+ * - CONFIRMED: 재고는 유지하고 선점 기록·lock 정리
+ * 반환: 현재 상태
+ */
+async function settleNonPending(
+  reservationId: string,
+  zoneId: string,
+  userId: string,
+): Promise<'PENDING' | 'CONFIRMED' | 'CANCELLED' | 'EXPIRED' | null> {
+  const current = await reservationRepo.findReservationById(reservationId);
+  if (!current) return null;
+  if (current.status === 'CANCELLED' || current.status === 'EXPIRED') {
+    await reservationRepo.releaseStock(zoneId, userId, reservationId);
+    await removeReservationExpiryJobs(reservationId);
+  } else if (current.status === 'CONFIRMED') {
+    await reservationRepo.commitStock(zoneId, userId, reservationId);
+  }
+  return current.status;
 }
 
 export async function getMyReservations(userId: string) {
@@ -165,8 +221,15 @@ export async function handleWebhook(body: TossWebhookBody) {
       paidAt: new Date(),
     });
     if (confirmed) {
-      // Redis lock 해제 (재고는 차감된 상태 유지)
-      await reservationRepo.deleteLock(confirmed.concertZoneId, confirmed.userId);
+      // 선점 기록·lock 정리 (재고는 차감된 상태 유지). 확정은 이미 커밋됐으므로 실패해도 요청을 실패시키지 않음
+      try {
+        await reservationRepo.commitStock(confirmed.concertZoneId, confirmed.userId, confirmed.id);
+      } catch (err) {
+        logger.warn(
+          { err, reservationId: confirmed.id, concertZoneId: confirmed.concertZoneId },
+          '[handleWebhook] 확정 후 lock·선점 기록 정리 실패 (lock은 TTL로 만료됨)',
+        );
+      }
       // BullMQ 만료 job 취소 (원래 + 연장)
       await removeReservationExpiryJobs(reservationId);
       return;
@@ -220,7 +283,7 @@ async function releaseStockOrLog(
   caller: string,
 ): Promise<void> {
   try {
-    await reservationRepo.releaseStock(reservation.concertZoneId, reservation.userId, reservation.quantity);
+    await reservationRepo.releaseStock(reservation.concertZoneId, reservation.userId, reservation.id);
   } catch (err) {
     logger.error(
       { err, reservationId: reservation.id, concertZoneId: reservation.concertZoneId },

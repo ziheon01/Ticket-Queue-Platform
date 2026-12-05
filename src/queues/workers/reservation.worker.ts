@@ -83,7 +83,7 @@ export async function expireReservation(payload: ReservationExpiryPayload): Prom
 
   // 전이에 성공한 쪽만 재고 복구 (payload가 아니라 DB 값 사용)
   try {
-    await releaseStock(reservation.concertZoneId, reservation.userId, reservation.quantity);
+    await releaseStock(reservation.concertZoneId, reservation.userId, reservation.id);
   } catch (err) {
     logger.error(
       { err, reservationId: reservation.id, concertZoneId: reservation.concertZoneId },

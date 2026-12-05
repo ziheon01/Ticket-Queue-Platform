@@ -533,3 +533,46 @@ Known Issues (추후 수정 필요):
   결과: AC16~AC21 수정 전 각 20/20 실패 → 수정 후 각 0/20 실패, 양쪽 승리 경로 모두 실행 확인. 전체 77 → 94개 통과
   남은 일: 범위 밖 발견(plan.md 0절 표 — deletePost, createReply, refresh, adminUpdateZone/updateZone 잔량 덮어쓰기,
         admitNextUser, expireDisconnect), 백엔드 ESLint 설정 부재, README 갱신(문안 제안 상태)
+[2026-12-05] 리뷰 반영(plan.md 11절) 착수 — 재현 테스트 작성, 설계 승인 대기 (src 미변경).
+  재현 테스트(spyOn 없음, 선점 전 상태의 PENDING 행을 DB에 직접 생성 후 취소) 수정 전 결과:
+    R1  선점 전 예매 취소           : 실패 — Redis 재고 100 → 102 (받은 적 없는 재고 +q 복구 = 초과 판매)
+    R1b 다른 예매 lock 보호        : 실패 — 같은 사용자·구역 다른 PENDING 예매의 lock 삭제됨 (Received null)
+  설계상 발견: 리뷰 제안대로 "lock 값 == reservationId일 때만 재고 복구"만 두면, lock TTL(300초)이 만료 job보다 먼저
+        끝나 타이머 만료 시 재고가 영영 복구되지 않음 → 선점 기록 키(reservation:{id}:hold) 방식 제안
+  알려진 한계 / 기술 부채 (처리 안 함):
+    - 연장 중 lock 소실로 400을 받은 예매가 _ext job 실행 전까지 PENDING으로 남음 (재고 유지, 그 사이 결제 시 정상 확정)
+    - transitionFromPending 트랜잭션이 repository에 있어 CLAUDE.md "Service에서 트랜잭션 관리" 규칙과 다름
+[2026-12-05] 리뷰 반영(plan.md 11절) 구현 완료 (typecheck 통과, 전체 98/98 통과, 6 suites).
+  설계: 선점 기록 키 reservation:{id}:hold (값 = 선점 수량, TTL 24시간 안전장치)
+        - 선점 Lua: 재고 차감 + lock + hold를 한 스크립트에서 설정
+        - 재고 복구 Lua: hold를 지워서 있었을 때만 그 수량만큼 INCRBY (정확히 1회), lock은 값이 이 예매일 때만 삭제
+        - 확정 Lua(commitStock): hold 삭제 + 이 예매 lock만 삭제 (재고는 차감 유지)
+        - Payment를 예매 행과 함께 생성(중첩 create) → 결제 레코드 없는 PENDING 구간 제거
+        - completeReservation(선점 이후 단계 분리): -1/-2·예외 롤백을 transitionFromPending(CANCELLED)으로,
+          마지막에 상태 재확인 → CANCELLED/EXPIRED면 hold 기준 정산 후 409, CONFIRMED면 commitStock
+        - DONE 확정 후 commitStock 실패 → logger.warn({ reservationId })만 남기고 200
+        - 삭제: createPayment, deleteLock(→ commitStock)
+  hold TTL 판단: 정상 PENDING 최대 수명 10분의 약 144배. 워커가 하루 가까이 멈춰도 재고 복구 가능하고,
+        예상 못 한 경로로 남은 키(이미 error/warn 로그가 남는 경우)는 자동 정리됨 → 24시간으로 결정
+  재현·장애 주입 테스트 (수정 전 → 수정 후):
+    R1  선점 전 예매 취소              : 실패(Redis 재고 100 → 102, 초과 판매) → 통과
+    R1b 다른 예매 lock 보호            : 실패(다른 PENDING 예매 lock 삭제) → 통과
+    R2  취소 후 생성 나머지 단계 실행   : 실패(201 응답, CANCELLED 예매에 READY 결제, lock 잔존.
+                                        재고는 취소의 잘못된 +2와 선점 −2가 상쇄돼 우연히 100) → 통과(409, 재고·불변식 유지, lock 없음)
+    L1  확정 후 lock 정리만 실패        : 실패(500) → 통과(200, CONFIRMED·DONE 유지, warn에 reservationId)
+        L1 장애 주입 범위: 확정 Lua(본문 '-- commit-stock' 표식) eval 호출과, 수정 전 경로인 해당 lock 키 DEL만 실패시킴
+  R1 테스트 기준값 수정: 불변식 기준을 "선점 전 PENDING 행 생성 후"에서 "행 생성 전"으로 옮김
+        (선점 전 행 자체가 일시적 불일치라 기존 기준값이 그 상태를 정답으로 삼고 있었음. 더 엄격한 쪽으로 수정)
+  동시성 테스트 1회: AC16~AC21 전부 0/20, AC25(d) PX 3ms 재현, concurrency 파일 21/21
+  scripts/test-preemption.ts (재고 100 / 200명 동시, dev 서버 기동 후 3회):
+    Run 1 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 636.2ms
+    Run 2 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 542.2ms
+    Run 3 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 503.1ms
+    hold 키 306개 확인(스크립트 300 = 성공 수와 일치 + reservation.test.ts가 남긴 6개, TTL 약 86,390초)
+  README: 157~158 멱등성 설명 교체, 테스트 수 6 suites / 98 cases, 구조 설명에 concurrency 테스트 한 줄 추가
+  참고: reservation.test.ts(AC1~AC15 파일)의 afterAll은 hold 키를 지우지 않아 실행마다 수 개가 남음(24시간 후 자동 만료).
+        AC1~AC15 파일은 손대지 않기로 해서 그대로 둠
+다음: 사용자 확인 대기 (커밋은 사용자가 직접)
+[2026-12-05] reservation.test.ts afterAll에 hold 키(reservation:*:hold) 정리 추가 (기대값 변경 없음).
+  전체 98/98 통과(6 suites). Redis hold 키: 실행 전 306개 → 실행 후 0개
+  (실행 전 306 = test-preemption 스크립트 300 + 이전 테스트 잔여 6. 테스트 파일들은 원래 DB 예매를 전부 지우므로 함께 정리돼도 정합성 영향 없음)

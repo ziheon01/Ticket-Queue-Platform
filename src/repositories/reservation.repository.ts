@@ -7,15 +7,18 @@ import type { CreateReservationInput } from '../dtos/reservation.dto';
 
 export const stockKey = (zoneId: string) => `zone:${zoneId}:stock`;
 export const lockKey = (zoneId: string, userId: string) => `zone:${zoneId}:lock:${userId}`;
+/** 선점 기록: 이 예매가 실제로 차감한 수량. 있으면 "돌려받을 재고가 있다"는 뜻 */
+export const holdKey = (reservationId: string) => `reservation:${reservationId}:hold`;
 
-// ── Lua script: 재고 복구 + lock 삭제 원자 처리 ─────────────
-const RELEASE_SCRIPT = `
-redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
-redis.call('DEL', KEYS[2])
-return 1
-`;
+/**
+ * hold 키 TTL (안전장치). 정상 경로에서는 재고 복구/확정 스크립트가 즉시 지운다.
+ * 예매가 PENDING으로 있을 수 있는 최대 시간(선점 5분 + 연장 5분 = 10분)보다 충분히 길게 잡아,
+ * 워커 장애로 만료 처리가 늦어져도 재고를 돌려받을 수 있게 하고, 예상 못 한 경로로 남은 키만 정리되게 한다.
+ */
+export const HOLD_TTL_SECONDS = 24 * 60 * 60;
 
-// ── Lua script: 재고 확인 + 차감 + lock 설정 원자 처리 ──────
+// ── Lua script: 재고 확인 + 차감 + lock 설정 + 선점 기록 원자 처리 ──
+// KEYS: 1=stock, 2=lock, 3=hold / ARGV: 1=수량, 2=lock TTL, 3=reservationId, 4=hold TTL
 // Returns: 1=성공, -1=재고부족, -2=이미선점중
 const PREEMPT_SCRIPT = `
 local stock = tonumber(redis.call('GET', KEYS[1]))
@@ -30,6 +33,38 @@ if redis.call('EXISTS', KEYS[2]) == 1 then
 end
 redis.call('DECRBY', KEYS[1], tonumber(ARGV[1]))
 redis.call('SET', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[3], ARGV[1], 'EX', tonumber(ARGV[4]))
+return 1
+`;
+
+// ── Lua script: 재고 복구 (선점 기록이 있을 때만, 정확히 1회) ─────
+// KEYS: 1=stock, 2=lock, 3=hold / ARGV: 1=reservationId
+// - hold가 있으면 지우고 그 수량만큼 INCRBY → 선점하지 않은 예매는 재고를 늘리지 않음, 중복 호출해도 1회만 복구
+// - lock은 값이 이 예매일 때만 삭제 → 같은 사용자·구역의 다른 예매 lock 보호
+// - lock 존재 여부로 판단하지 않는 이유: lock TTL(5분)이 만료 job보다 먼저 끝나 만료 시점엔 lock이 없음
+// Returns: 1=복구함, 0=복구할 선점 없음
+const RELEASE_SCRIPT = `
+-- release-stock
+local held = redis.call('GET', KEYS[3])
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+end
+if held then
+  redis.call('DEL', KEYS[3])
+  redis.call('INCRBY', KEYS[1], tonumber(held))
+  return 1
+end
+return 0
+`;
+
+// ── Lua script: 확정 (재고는 차감된 채 유지, 선점 기록·lock 정리) ──
+// KEYS: 1=lock, 2=hold / ARGV: 1=reservationId
+const COMMIT_SCRIPT = `
+-- commit-stock
+redis.call('DEL', KEYS[2])
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+end
 return 1
 `;
 
@@ -44,32 +79,38 @@ export async function preemptStock(
 ): Promise<number> {
   const result = await redis.eval(
     PREEMPT_SCRIPT,
-    2,
+    3,
     stockKey(zoneId),
     lockKey(zoneId, userId),
+    holdKey(reservationId),
     String(quantity),
     String(ttlSeconds),
     reservationId,
+    String(HOLD_TTL_SECONDS),
   );
   return result as number;
 }
 
+/** 이 예매가 선점한 재고를 돌려준다 (선점 기록이 있을 때만, 정확히 1회). 복구했으면 true */
 export async function releaseStock(
   zoneId: string,
   userId: string,
-  quantity: number,
-): Promise<void> {
-  await redis.eval(
+  reservationId: string,
+): Promise<boolean> {
+  const result = await redis.eval(
     RELEASE_SCRIPT,
-    2,
+    3,
     stockKey(zoneId),
     lockKey(zoneId, userId),
-    String(quantity),
+    holdKey(reservationId),
+    reservationId,
   );
+  return result === 1;
 }
 
-export async function deleteLock(zoneId: string, userId: string): Promise<void> {
-  await redis.del(lockKey(zoneId, userId));
+/** 결제 확정: 차감한 재고는 그대로 두고 선점 기록과 (이 예매의) lock을 정리한다 */
+export async function commitStock(zoneId: string, userId: string, reservationId: string): Promise<void> {
+  await redis.eval(COMMIT_SCRIPT, 2, lockKey(zoneId, userId), holdKey(reservationId), reservationId);
 }
 
 export async function getLockTtl(zoneId: string, userId: string): Promise<number> {
@@ -102,6 +143,7 @@ export async function createReservation(
   input: CreateReservationInput,
   totalPrice: number,
 ) {
+  // 결제 레코드를 예매 행과 함께 생성 → "결제 레코드 없는 PENDING" 구간을 없앤다
   return prisma.reservation.create({
     data: {
       userId,
@@ -109,6 +151,7 @@ export async function createReservation(
       quantity: input.quantity,
       totalPrice,
       status: 'PENDING',
+      payment: { create: { amount: totalPrice, status: 'READY' } },
     },
   });
 }
@@ -248,16 +291,4 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> {
     data: { extendedAt: at },
   });
   return count === 1;
-}
-
-// ── Payment ──────────────────────────────────────────────
-
-export async function createPayment(reservationId: string, amount: number) {
-  return prisma.payment.create({
-    data: {
-      reservationId,
-      amount,
-      status: 'READY',
-    },
-  });
 }
