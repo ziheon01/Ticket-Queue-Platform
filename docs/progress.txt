@@ -494,3 +494,20 @@ Known Issues (추후 수정 필요):
   동시성 테스트 1회: AC16~AC21 전부 0/20 실패, 분포 AC16 EXPIRED10/CONFIRMED10, AC17 CONFIRMED11/CANCELLED9,
         AC18 EXPIRED10/CANCELLED10, AC19 EXPIRED11/CANCELLED9, AC20 EXPIRED(연장 400)12/PENDING(연장 200)8, AC21 PENDING20
 다음: 6단계(AC22~AC24, 컨트롤러 Authorization 로그 제거, logger redact) — 사용자 확인 후
+[2026-12-05] 동시성 수정 6단계 완료 (typecheck 통과, 전체 94/94 통과 = 기존 77 + 신규 17).
+  AC25(d) 확인: 기존엔 재현 실패 시 expect(hit).not.toBeNull()로 실패는 했지만 메시지가 "Received: null"뿐이었음.
+        → 재현 실패 시 "AC25(d) 전제 상태 재현 실패 … PX_CANDIDATES 조정 필요" + 후보별 시도 결과를 담은 Error를 던지도록 변경.
+        PX 후보를 임시로 [500]으로 바꿔 실패 메시지 출력 확인 후 원복함
+  AC22~AC24 (reservation.concurrency.test.ts, 수정 전 → 수정 후):
+    AC22 EXPIRED 예매에 DONE   : 실패(paymentKey 미저장 — Expected "pk_…", Received null) → 통과
+    AC22 CANCELLED 예매에 DONE : 실패(동일) → 통과
+    AC23 CONFIRMED에 DONE 재전송: 통과 → 통과 (회귀 방지)
+    AC24(a) webhook Authorization: 실패(비밀값이 로그 2줄에 노출 — 컨트롤러 "[WEBHOOK] 인증 헤더", pino-http 요청 로그) → 통과
+    AC24(b) 일반 API Bearer 토큰 : 실패(pino-http 요청 로그 headers에 노출) → 통과, "[Redacted]" 치환 확인
+    로그 검증 방식: pino 출력 스트림(pino.symbols.streamSym)의 write를 가로채 직렬화·redact가 끝난 실제 출력 줄을 검사
+  구현: payment.controller.ts Authorization 로그 삭제 / logger.ts redact ['req.headers.authorization', 'req.headers.cookie']
+        reservation.repository.ts recordLatePaymentKey(reservationId, paymentKey) — payment status는 그대로
+        reservation.service.ts handleDoneForNonPending — CONFIRMED는 멱등 무시, EXPIRED/CANCELLED는
+          logger.error({ reservationId, paymentKey, currentStatus }) + paymentKey 기록, 200 응답
+  동시성 테스트 1회: AC16~AC21 전부 0/20, AC25(d) PX 4ms에서 재현
+다음: 7단계(워커 console → logger) — 사용자 확인 후

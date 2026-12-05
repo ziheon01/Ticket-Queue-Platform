@@ -243,6 +243,14 @@ export async function transitionFromPending(
   });
 }
 
+/**
+ * 이미 종료(EXPIRED/CANCELLED)된 예매에 결제 완료가 도착했을 때 paymentKey만 기록한다 (status 유지).
+ * "status ≠ DONE AND paymentKey IS NOT NULL" 조건으로 환불 확인 대상을 조회할 수 있다.
+ */
+export async function recordLatePaymentKey(reservationId: string, paymentKey: string): Promise<void> {
+  await prisma.payment.updateMany({ where: { reservationId }, data: { paymentKey } });
+}
+
 /** 결제 시간 연장 권한 확보: PENDING이고 아직 연장하지 않았을 때만 extendedAt 기록 */
 export async function claimExtension(id: string, at: Date): Promise<boolean> {
   const { count } = await prisma.reservation.updateMany({

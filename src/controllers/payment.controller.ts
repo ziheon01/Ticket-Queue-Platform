@@ -7,7 +7,6 @@ import logger from '../utils/logger';
 
 export async function tossWebhookHandler(req: Request, res: Response): Promise<void> {
   logger.info({ body: req.body }, '[WEBHOOK] 수신됨');
-  logger.info({ authorization: req.headers.authorization }, '[WEBHOOK] 인증 헤더');
 
   let parsed;
   try {

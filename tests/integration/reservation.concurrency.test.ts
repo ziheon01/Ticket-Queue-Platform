@@ -8,6 +8,7 @@
  *   한 번 반복할 때 불변식 차이(gap)가 변했는지로 판정한다 (앞선 반복의 실패가 누적돼 보이지 않도록)
  */
 import request from 'supertest';
+import pino from 'pino';
 import app from '../../src/index';
 import { prisma } from '../../src/utils/prisma';
 import { redis } from '../../src/utils/redis';
@@ -698,19 +699,28 @@ describe('AC25: 연장 후 만료 job', () => {
     // 타이밍에 의존하므로 PX 값을 바꿔 가며 해당 상태(400 + extendedAt 기록)가 나올 때까지 시도한다.
     const PX_CANDIDATES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40];
     let hit: { id: string; px: number } | null = null;
+    const attempts: string[] = [];
     for (const px of PX_CANDIDATES) {
       const candidateId = await createPending(zoneId);
       await redis.pexpire(lockKey(zoneId, userId), px);
       const res = await sendExtend(candidateId);
       const r = await prisma.reservation.findUniqueOrThrow({ where: { id: candidateId } });
+      attempts.push(`PX ${px}ms → 응답 ${res.status}, extendedAt ${r.extendedAt ? '기록됨' : '없음'}, ${r.status}`);
       if (res.status === 400 && r.extendedAt !== null && r.status === 'PENDING') {
         hit = { id: candidateId, px };
         break;
       }
     }
-    expect(hit).not.toBeNull();
-    const id = (hit as { id: string }).id;
-    console.log(`[AC25-d] lock PX ${(hit as { px: number }).px}ms에서 "권한 확보 + lock 없음 → 400" 상태 재현`);
+    // 재현 실패 시 검증 없이 통과하지 않도록 명시적으로 실패시킨다
+    if (!hit) {
+      throw new Error(
+        'AC25(d) 전제 상태 재현 실패: 모든 PX 후보에서 "400 + extendedAt 기록 + PENDING" 상태가 나오지 않아 ' +
+          '이후 단언을 검증하지 못함. 환경 속도에 맞게 PX_CANDIDATES 조정 필요.\n' +
+          attempts.join('\n'),
+      );
+    }
+    const id = hit.id;
+    console.log(`[AC25-d] lock PX ${hit.px}ms에서 "권한 확보 + lock 없음 → 400" 상태 재현`);
 
     // 원래 job → 연장된 예매라 no-op
     const originalPayload = await getJobPayload(`expiry_${id}`);
@@ -726,5 +736,133 @@ describe('AC25: 연장 후 만료 job', () => {
     await expireReservation(extPayload as ReservationExpiryPayload);
     expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('EXPIRED');
     expect(await stockOf(zoneId)).toBe(stockBefore + QTY);
+  });
+});
+
+// ──────────────────────────────────────────
+// AC22~AC23: 종료된 예매에 도착한 DONE webhook
+// ──────────────────────────────────────────
+
+describe('AC22~AC23: 이미 종료된 예매에 DONE webhook', () => {
+  async function zoneNumbers(zoneId: string): Promise<{ stock: number; remain: number }> {
+    const zone = await prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } });
+    return { stock: Number(await redis.get(stockKey(zoneId))), remain: zone.remainQuantity };
+  }
+
+  it.each([
+    ['EXPIRED', 'FAILED'],
+    ['CANCELLED', 'CANCELLED'],
+  ] as const)(
+    'AC22: %s 예매에 DONE → 200, 상태 유지, Payment status 유지(%s) + paymentKey만 저장, 재고 불변, logger.error 1회',
+    async (finalStatus, paymentStatus) => {
+      const zoneId = await createZone(`AC22-${finalStatus}`);
+      const id = await createPending(zoneId);
+      if (finalStatus === 'EXPIRED') {
+        await expireReservation(expiryPayload(id, zoneId));
+      } else {
+        expect((await sendCancel(id)).status).toBe(200);
+      }
+      const before = await zoneNumbers(zoneId);
+      const errorSpy = jest.spyOn(logger, 'error');
+      const paymentKey = `pk_ac22_late_${finalStatus}`;
+
+      const res = await sendWebhook(id, 'DONE', paymentKey);
+
+      expect(res.status).toBe(200);
+      const reservation = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+      expect(reservation.status).toBe(finalStatus);
+      const payment = await prisma.payment.findUniqueOrThrow({ where: { reservationId: id } });
+      expect(payment.status).toBe(paymentStatus);
+      expect(payment.paymentKey).toBe(paymentKey);
+      expect(await zoneNumbers(zoneId)).toEqual(before);
+      const lateDoneLogs = errorSpy.mock.calls.filter(
+        ([obj]) =>
+          typeof obj === 'object' &&
+          obj !== null &&
+          (obj as Record<string, unknown>).reservationId === id &&
+          (obj as Record<string, unknown>).paymentKey === paymentKey,
+      );
+      expect(lateDoneLogs).toHaveLength(1);
+    },
+  );
+
+  it('AC23: CONFIRMED 예매에 DONE 재전송 → 200, 아무 변화 없음, logger.error 호출 없음', async () => {
+    const zoneId = await createZone('AC23');
+    const id = await createPending(zoneId);
+    expect((await sendWebhook(id, 'DONE', 'pk_ac23_first')).status).toBe(200);
+    const before = await zoneNumbers(zoneId);
+    const paymentBefore = await prisma.payment.findUniqueOrThrow({ where: { reservationId: id } });
+    const errorSpy = jest.spyOn(logger, 'error');
+
+    const res = await sendWebhook(id, 'DONE', 'pk_ac23_retry');
+
+    expect(res.status).toBe(200);
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('CONFIRMED');
+    const paymentAfter = await prisma.payment.findUniqueOrThrow({ where: { reservationId: id } });
+    expect(paymentAfter.status).toBe('DONE');
+    expect(paymentAfter.paymentKey).toBe(paymentBefore.paymentKey);
+    expect(paymentAfter.paidAt?.getTime()).toBe(paymentBefore.paidAt?.getTime());
+    expect(await zoneNumbers(zoneId)).toEqual(before);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+// ──────────────────────────────────────────
+// AC24: Authorization 헤더 값이 로그에 남지 않음
+// ──────────────────────────────────────────
+
+describe('AC24: Authorization 헤더 로그 미기록', () => {
+  /**
+   * pino는 메인 스레드에서 직렬화·redact를 마친 JSON 한 줄을 출력 스트림에 write한다
+   * (pino-http의 요청 단위 child logger도 같은 스트림 공유). 그 write를 가로채 실제 출력 내용을 확인한다.
+   */
+  function captureLogOutput(): { lines: string[]; restore: () => void } {
+    const stream = (logger as unknown as Record<symbol, { write: (chunk: string) => boolean }>)[
+      pino.symbols.streamSym
+    ];
+    const lines: string[] = [];
+    const spy = jest.spyOn(stream, 'write').mockImplementation(function (this: unknown, chunk: string) {
+      lines.push(String(chunk));
+      return true;
+    });
+    return { lines, restore: () => spy.mockRestore() };
+  }
+
+  /** pino-http는 응답 finish 이벤트에서 로그를 쓰므로 한 틱 기다린다 */
+  const flush = () => new Promise((r) => setTimeout(r, 50));
+
+  it('AC24(a): webhook 요청의 Authorization 값이 어떤 로그에도 남지 않음', async () => {
+    const zoneId = await createZone('AC24-a');
+    const id = await createPending(zoneId);
+    const secret = 'Basic dGVzdF9zZWNyZXRfa2V5X2FjMjQ6';
+    const capture = captureLogOutput();
+
+    const res = await request(app)
+      .post('/api/payments/webhook')
+      .set('Authorization', secret)
+      .send({
+        eventType: 'PAYMENT_STATUS_CHANGED',
+        data: { paymentKey: 'pk_ac24', orderId: id, orderName: '', status: 'DONE', totalAmount: PRICE * QTY },
+      });
+    await flush();
+    capture.restore();
+
+    expect(res.status).toBe(200);
+    expect(capture.lines.length).toBeGreaterThan(0); // 로그 캡처 자체가 동작했는지
+    expect(capture.lines.filter((l) => l.includes(secret))).toEqual([]);
+  });
+
+  it('AC24(b): 일반 인증 API 요청(GET /api/reservations)의 Bearer 토큰이 로그에 남지 않고 [Redacted]로 치환', async () => {
+    const capture = captureLogOutput();
+
+    const res = await request(app).get('/api/reservations').set('Authorization', `Bearer ${userToken}`);
+    await flush();
+    capture.restore();
+
+    expect(res.status).toBe(200);
+    const requestLogs = capture.lines.filter((l) => l.includes('/api/reservations'));
+    expect(requestLogs.length).toBeGreaterThan(0); // pino-http 요청 로그가 실제로 캡처됐는지
+    expect(capture.lines.filter((l) => l.includes(userToken))).toEqual([]);
+    expect(requestLogs.some((l) => l.includes('"authorization":"[Redacted]"'))).toBe(true);
   });
 });

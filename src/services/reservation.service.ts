@@ -171,8 +171,7 @@ export async function handleWebhook(body: TossWebhookBody) {
       await removeReservationExpiryJobs(reservationId);
       return;
     }
-    await ensureReservationExists(reservationId);
-    // 이미 최종 상태 → 멱등 처리 (종료된 예매에 온 DONE 기록은 6단계에서 추가)
+    await handleDoneForNonPending(reservationId, body.paymentKey);
     return;
   }
 
@@ -190,6 +189,24 @@ export async function handleWebhook(body: TossWebhookBody) {
     }
     await ensureReservationExists(reservationId);
   }
+}
+
+/**
+ * PENDING이 아닌 예매에 DONE이 도착한 경우
+ * - CONFIRMED: Toss 재전송 → 정상 멱등 처리 (아무것도 하지 않음)
+ * - EXPIRED/CANCELLED: 결제는 됐는데 표가 없는 이상 상태 → 에러 로그 + paymentKey만 기록 (status 유지)
+ *   200으로 응답해 Toss 재시도가 반복되지 않게 한다
+ */
+async function handleDoneForNonPending(reservationId: string, paymentKey: string): Promise<void> {
+  const reservation = await reservationRepo.findReservationById(reservationId);
+  if (!reservation) throw new AppError(404, '예매를 찾을 수 없습니다');
+  if (reservation.status === 'CONFIRMED' || reservation.status === 'PENDING') return;
+
+  logger.error(
+    { reservationId, paymentKey, currentStatus: reservation.status },
+    '[handleWebhook] 종료된 예매에 결제 완료(DONE) 도착 — 결제됐지만 예매 없음, 환불 확인 필요',
+  );
+  await reservationRepo.recordLatePaymentKey(reservationId, paymentKey);
 }
 
 async function ensureReservationExists(reservationId: string): Promise<void> {
