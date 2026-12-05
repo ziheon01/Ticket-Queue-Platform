@@ -45,12 +45,23 @@ export async function addReservationExpiryJob(payload: ReservationExpiryPayload)
   });
 }
 
+/**
+ * 만료 job 제거 (best-effort): 실패해도 예외를 던지지 않고 warn만 남긴다.
+ * - job이 active(Worker가 처리 중)이면 BullMQ remove()가 예외를 던진다.
+ *   이미 커밋한 상태 전이 요청을 job 정리 실패 때문에 500으로 만들지 않기 위함.
+ * - 남은 job은 실행돼도 조건부 전이라 no-op이다.
+ */
 export async function removeReservationExpiryJob(
   reservationId: string,
   kind: ExpiryJobKind = 'original',
 ): Promise<void> {
-  const job = await expiryQueue.getJob(expiryJobId(reservationId, kind));
-  if (job) await job.remove();
+  const jobId = expiryJobId(reservationId, kind);
+  try {
+    const job = await expiryQueue.getJob(jobId);
+    if (job) await job.remove();
+  } catch (err) {
+    logger.warn({ err, jobId, reservationId }, '[removeReservationExpiryJob] 만료 job 제거 실패 (무시하고 진행)');
+  }
 }
 
 /** 원래 job과 연장 job을 모두 제거 */

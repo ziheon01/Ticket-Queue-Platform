@@ -613,3 +613,118 @@ describe('예매 상태 전이 동시성 (×20: 10회 동시 출발 + 10회 순�
     expectNoFailures(await runScenario('AC21', () => iterExtendVsExtend(zoneId)));
   });
 });
+
+// ──────────────────────────────────────────
+// AC25: 연장 후 만료 job 존재 (연장 job은 별도 jobId expiry_{id}_ext)
+// ──────────────────────────────────────────
+
+describe('AC25: 연장 후 만료 job', () => {
+  async function getJobPayload(jobId: string): Promise<ReservationExpiryPayload | null> {
+    const job = await expiryQueue.getJob(jobId);
+    return job ? (job.data as ReservationExpiryPayload) : null;
+  }
+
+  async function stockOf(zoneId: string): Promise<number> {
+    return Number(await redis.get(stockKey(zoneId)));
+  }
+
+  it('AC25(a): 연장 200 후 expiry_{id}_ext job이 delayed 상태로 존재', async () => {
+    const zoneId = await createZone('AC25-a');
+    const id = await createPending(zoneId);
+    await redis.expire(lockKey(zoneId, userId), 55);
+
+    const res = await sendExtend(id);
+
+    expect(res.status).toBe(200);
+    const extJob = await expiryQueue.getJob(`expiry_${id}_ext`);
+    expect(extJob).toBeDefined();
+    expect(await extJob?.getState()).toBe('delayed');
+    expect((extJob?.data as ReservationExpiryPayload).jobKind).toBe('extended');
+  });
+
+  it('AC25(b): 원래 job 제거가 실패해도 연장은 200, ext job 존재, 원래 job 실행은 no-op', async () => {
+    const zoneId = await createZone('AC25-b');
+    const id = await createPending(zoneId);
+    await redis.expire(lockKey(zoneId, userId), 55);
+
+    // 장애 주입: 원래 job 조회(제거 경로)만 실패시킨다 (BullMQ Queue 객체 — 외부 의존성 장애 재현)
+    const originalGetJob = expiryQueue.getJob.bind(expiryQueue);
+    const getJobSpy = jest.spyOn(expiryQueue, 'getJob').mockImplementation(async (jobId: string) => {
+      if (jobId === `expiry_${id}`) throw new Error('주입된 job 제거 실패');
+      return originalGetJob(jobId);
+    });
+
+    const res = await sendExtend(id);
+    getJobSpy.mockRestore();
+
+    expect(res.status).toBe(200);
+    expect(await expiryQueue.getJob(`expiry_${id}_ext`)).toBeDefined();
+
+    // 제거에 실패한 원래 job이 그대로 남아 있고, 그 payload로 실행해도 아무것도 바뀌지 않음
+    const originalPayload = await getJobPayload(`expiry_${id}`);
+    expect(originalPayload).not.toBeNull();
+    const stockBefore = await stockOf(zoneId);
+
+    await expireReservation(originalPayload as ReservationExpiryPayload);
+
+    const reservation = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+    expect(reservation.status).toBe('PENDING');
+    expect(await stockOf(zoneId)).toBe(stockBefore);
+  });
+
+  it('AC25(c): ext job payload로 만료 처리 → EXPIRED + 재고 복구 정확히 1회', async () => {
+    const zoneId = await createZone('AC25-c');
+    const id = await createPending(zoneId);
+    await redis.expire(lockKey(zoneId, userId), 55);
+    expect((await sendExtend(id)).status).toBe(200);
+
+    const extPayload = await getJobPayload(`expiry_${id}_ext`);
+    expect(extPayload).not.toBeNull();
+    const stockBefore = await stockOf(zoneId);
+
+    await expireReservation(extPayload as ReservationExpiryPayload);
+    // 같은 ext job이 한 번 더 실행돼도 재고는 다시 복구되지 않음
+    await expireReservation(extPayload as ReservationExpiryPayload);
+
+    const reservation = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+    expect(reservation.status).toBe('EXPIRED');
+    expect(await stockOf(zoneId)).toBe(stockBefore + QTY);
+  });
+
+  it('AC25(d): 권한은 확보했지만 lock이 이미 없어 400 → 원래 job은 no-op, ext job이 EXPIRED + 재고 복구 1회', async () => {
+    const zoneId = await createZone('AC25-d');
+
+    // lock을 수 ms 뒤 사라지게 해서 "TTL 검사는 통과(0초) → 권한 확보 → EXPIRE 시점엔 lock 없음" 순서를 만든다.
+    // 타이밍에 의존하므로 PX 값을 바꿔 가며 해당 상태(400 + extendedAt 기록)가 나올 때까지 시도한다.
+    const PX_CANDIDATES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40];
+    let hit: { id: string; px: number } | null = null;
+    for (const px of PX_CANDIDATES) {
+      const candidateId = await createPending(zoneId);
+      await redis.pexpire(lockKey(zoneId, userId), px);
+      const res = await sendExtend(candidateId);
+      const r = await prisma.reservation.findUniqueOrThrow({ where: { id: candidateId } });
+      if (res.status === 400 && r.extendedAt !== null && r.status === 'PENDING') {
+        hit = { id: candidateId, px };
+        break;
+      }
+    }
+    expect(hit).not.toBeNull();
+    const id = (hit as { id: string }).id;
+    console.log(`[AC25-d] lock PX ${(hit as { px: number }).px}ms에서 "권한 확보 + lock 없음 → 400" 상태 재현`);
+
+    // 원래 job → 연장된 예매라 no-op
+    const originalPayload = await getJobPayload(`expiry_${id}`);
+    expect(originalPayload).not.toBeNull();
+    const stockBefore = await stockOf(zoneId);
+    await expireReservation(originalPayload as ReservationExpiryPayload);
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('PENDING');
+    expect(await stockOf(zoneId)).toBe(stockBefore);
+
+    // ext job → EXPIRED + 재고 복구 정확히 1회
+    const extPayload = await getJobPayload(`expiry_${id}_ext`);
+    expect(extPayload).not.toBeNull();
+    await expireReservation(extPayload as ReservationExpiryPayload);
+    expect((await prisma.reservation.findUniqueOrThrow({ where: { id } })).status).toBe('EXPIRED');
+    expect(await stockOf(zoneId)).toBe(stockBefore + QTY);
+  });
+});

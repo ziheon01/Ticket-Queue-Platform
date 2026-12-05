@@ -478,3 +478,19 @@ Known Issues (추후 수정 필요):
   flaky 판단: 통과/실패는 3회 모두 동일. 분포가 바뀐 곳은 AC20 4ms 한 칸뿐이며, 두 결과 모두 단언을 만족하는 정상 결과
         (승패가 갈리는 경계가 2~6ms 사이라는 뜻). 양쪽 결과 단언은 경계 바깥 값(0ms·50ms)으로도 충족되므로 지연값 여유 충분
 다음: 5단계(job 제거 best-effort + AC25)
+[2026-12-05] 동시성 수정 5단계 완료 — job 제거 best-effort + AC25 (typecheck 통과, 전체 89/89 통과 = 기존 77 + 신규 12).
+  구현: reservation.worker.ts removeReservationExpiryJob을 try/catch로 감싸 실패 시 logger.warn({ jobId, reservationId })만 남김
+        (removeReservationExpiryJobs·expireReservation·webhook·취소·연장 경로 모두 이 함수를 거침)
+  AC25 테스트 (reservation.concurrency.test.ts):
+    (a) 연장 200 후 expiry_{id}_ext job이 delayed 상태, jobKind 'extended'
+    (b) expiryQueue.getJob을 원래 job ID에 한해 실패시키는 장애 주입(BullMQ Queue 객체 spy) → 연장 200, ext job 존재,
+        남은 원래 job의 payload로 만료 실행 시 PENDING 유지·재고 불변
+    (c) ext job payload로 만료 2회 실행 → EXPIRED, 재고 +q 정확히 1회
+    (d) lock을 PEXPIRE 수 ms로 줄여 "TTL 검사 통과 → 권한 확보 → EXPIRE 시점 lock 없음 → 400" 상태를 재현
+        (PX 1~40ms 후보를 순서대로 시도해 400 + extendedAt 기록 + PENDING인 경우를 찾음) →
+        원래 job no-op(PENDING·재고 불변), ext job → EXPIRED + 재고 +q 1회
+  수정 전(Red): (b)만 실패 — 원래 job 제거 예외가 그대로 올라가 연장 응답 500. (a)(c)(d)는 4단계 구현으로 이미 통과
+  수정 후: AC25 4개 통과. (d) 재현 지점은 4회 실행에서 PX 3ms·4ms·4ms·3ms (모두 첫 몇 후보 안에서 재현)
+  동시성 테스트 1회: AC16~AC21 전부 0/20 실패, 분포 AC16 EXPIRED10/CONFIRMED10, AC17 CONFIRMED11/CANCELLED9,
+        AC18 EXPIRED10/CANCELLED10, AC19 EXPIRED11/CANCELLED9, AC20 EXPIRED(연장 400)12/PENDING(연장 200)8, AC21 PENDING20
+다음: 6단계(AC22~AC24, 컨트롤러 Authorization 로그 제거, logger redact) — 사용자 확인 후
