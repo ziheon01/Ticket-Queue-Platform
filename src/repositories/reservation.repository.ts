@@ -95,13 +95,6 @@ export async function findZoneById(zoneId: string) {
   });
 }
 
-export async function decrementZoneRemainQuantity(zoneId: string, quantity: number): Promise<void> {
-  await prisma.concertZone.update({
-    where: { id: zoneId },
-    data: { remainQuantity: { decrement: quantity } },
-  });
-}
-
 // ── Reservation ──────────────────────────────────────────
 
 export async function createReservation(
@@ -145,17 +138,14 @@ export async function findReservationsByUser(userId: string) {
   });
 }
 
+/** createReservation 실패 롤백 전용 (상태 전이 경로는 transitionFromPending 사용) */
 export async function updateReservationStatus(
   id: string,
   status: 'PENDING' | 'CONFIRMED' | 'CANCELLED' | 'EXPIRED',
-  extendedAt?: Date,
 ) {
   return prisma.reservation.update({
     where: { id },
-    data: {
-      status,
-      ...(extendedAt && { extendedAt }),
-    },
+    data: { status },
   });
 }
 
@@ -270,43 +260,4 @@ export async function createPayment(reservationId: string, amount: number) {
       status: 'READY',
     },
   });
-}
-
-export async function updatePaymentStatus(
-  reservationId: string,
-  status: 'READY' | 'DONE' | 'CANCELLED' | 'FAILED',
-  paymentKey?: string,
-  paidAt?: Date,
-) {
-  return prisma.payment.update({
-    where: { reservationId },
-    data: {
-      status,
-      ...(paymentKey && { paymentKey }),
-      ...(paidAt && { paidAt }),
-    },
-  });
-}
-
-export async function updateReservationAndPaymentInTx(
-  reservationId: string,
-  reservationStatus: 'CONFIRMED' | 'CANCELLED' | 'EXPIRED',
-  paymentStatus: 'DONE' | 'CANCELLED' | 'FAILED',
-  paymentKey?: string,
-  paidAt?: Date,
-) {
-  return prisma.$transaction([
-    prisma.reservation.update({
-      where: { id: reservationId },
-      data: { status: reservationStatus },
-    }),
-    prisma.payment.update({
-      where: { reservationId },
-      data: {
-        status: paymentStatus,
-        ...(paymentKey && { paymentKey }),
-        ...(paidAt && { paidAt }),
-      },
-    }),
-  ]);
 }

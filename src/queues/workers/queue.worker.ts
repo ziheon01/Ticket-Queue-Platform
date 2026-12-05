@@ -1,4 +1,5 @@
 import { Queue, Worker } from 'bullmq';
+import logger from '../../utils/logger';
 import { admitNextUser, expireDisconnect } from '../../services/queue.service';
 import { findAllConcerts } from '../../repositories/concert.repository';
 
@@ -34,7 +35,7 @@ export function startQueueAdmissionWorker(): Worker {
   );
 
   worker.on('failed', (job, err) => {
-    console.error(`[QueueAdmissionWorker] job ${job?.id} failed:`, err);
+    logger.error({ err, jobId: job?.id }, '[QueueAdmissionWorker] job 실패');
   });
 
   return worker;
@@ -70,7 +71,7 @@ export function startQueueDisconnectWorker(): Worker {
   );
 
   worker.on('failed', (job, err) => {
-    console.error(`[QueueDisconnectWorker] job ${job?.id} failed:`, err);
+    logger.error({ err, jobId: job?.id }, '[QueueDisconnectWorker] job 실패');
   });
 
   return worker;
@@ -79,5 +80,5 @@ export function startQueueDisconnectWorker(): Worker {
 export function scheduleDisconnectJob(concertId: string, userId: string): void {
   disconnectQueue
     .add('disconnect', { concertId, userId }, { delay: 30_000, removeOnComplete: 5 })
-    .catch((err) => console.error('[QueueDisconnect] schedule failed:', err));
+    .catch((err) => logger.error({ err, concertId, userId }, '[QueueDisconnect] job 등록 실패'));
 }

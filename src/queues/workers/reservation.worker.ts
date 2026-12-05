@@ -111,7 +111,7 @@ export function startReservationExpiryWorker(): Worker {
   );
 
   worker.on('failed', (job, err) => {
-    console.error(`[ReservationExpiryWorker] job ${job?.id} failed:`, err);
+    logger.error({ err, jobId: job?.id }, '[ReservationExpiryWorker] job 실패');
   });
 
   return worker;

@@ -1,4 +1,5 @@
 import { Worker } from 'bullmq';
+import logger from '../../utils/logger';
 import { tickConcertStatus } from '../../services/concert.service';
 import { CONCERT_STATUS_QUEUE } from '../concertStatus.queue';
 
@@ -17,14 +18,14 @@ export function startConcertStatusWorker(): Worker {
     async () => {
       const count = await tickConcertStatus();
       if (count > 0) {
-        console.log(`[ConcertStatusWorker] ${count}개 공연을 ON_SALE로 전환`);
+        logger.info({ count }, '[ConcertStatusWorker] 공연을 ON_SALE로 전환');
       }
     },
     { connection },
   );
 
   worker.on('failed', (job, err) => {
-    console.error(`[ConcertStatusWorker] job ${job?.id} failed:`, err);
+    logger.error({ err, jobId: job?.id }, '[ConcertStatusWorker] job 실패');
   });
 
   return worker;

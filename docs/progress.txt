@@ -511,3 +511,25 @@ Known Issues (추후 수정 필요):
           logger.error({ reservationId, paymentKey, currentStatus }) + paymentKey 기록, 200 응답
   동시성 테스트 1회: AC16~AC21 전부 0/20, AC25(d) PX 4ms에서 재현
 다음: 7단계(워커 console → logger) — 사용자 확인 후
+[2026-12-05] 동시성 수정 7~9단계 완료 (typecheck 통과, 전체 94/94 통과, 6 suites).
+  7단계: 워커 console 6곳 → pino logger (reservation.worker 1, queue.worker 3, concertStatus.worker 2).
+         grep -rn "console\." src/queues → 0건
+  8단계: 미사용 repository 함수 삭제 (src·tests·scripts·client/src 전체 grep 참조 0건 확인 후)
+         - decrementZoneRemainQuantity (잔량 차감이 transitionFromPending 트랜잭션 안으로 이동)
+         - updatePaymentStatus (만료 워커·취소의 결제 상태 갱신이 transitionFromPending으로 이동)
+         - updateReservationAndPaymentInTx (handleWebhook이 transitionFromPending으로 이동)
+         - updateReservationStatus의 extendedAt 파라미터 제거 (남은 호출 3곳은 createReservation 롤백, 모두 2인자)
+  9단계: npm run lint 실행 불가 — 백엔드에 ESLint 설정 파일이 없음(client/eslint.config.js만 존재, ESLint 10은
+         eslint.config.* 필수). main에서도 동일한 기존 문제라 이번 범위에서 손대지 않음
+[2026-12-05] ── 예매 상태 전이 동시성 수정 전체 요약 (브랜치 fix/reservation-concurrency) ──
+  문제: 웹훅 DONE/실패·만료 워커·사용자 취소·연장이 "조회 → status 확인 → 무조건 변경" 구조라 동시 도착 시 둘 다 통과
+        → 재고 2회 복구(초과 판매), 확정됐는데 재고 복구, 취소가 확정을 덮어씀, 만료된 예매가 연장으로 PENDING 부활
+  해결: transitionFromPending — PENDING 조건부 updateMany + count=1일 때만 결제 상태·잔량 차감을 같은 트랜잭션에서 처리,
+        전이에 성공한 쪽만 Redis 재고 복구/lock 해제/job 제거. 연장은 _ext job 등록 → claimExtension → lock 연장 순서,
+        원래 job 만료는 extendedAt IS NULL 조건으로 연장과 상호 배제. job 제거 best-effort.
+        종료된 예매의 DONE은 logger.error + paymentKey 기록. Authorization 로그 제거 + pino redact. 워커 logger 통일
+  테스트: tests/integration/reservation.concurrency.test.ts (17개) — AC16~AC21 20회 반복(10회 동시 + 10회 순서 뒤집기),
+        재고 불변식(Redis 재고 = DB 잔량 − PENDING 수량 합) 매 반복 검사, 보조 2개, AC22~AC25
+  결과: AC16~AC21 수정 전 각 20/20 실패 → 수정 후 각 0/20 실패, 양쪽 승리 경로 모두 실행 확인. 전체 77 → 94개 통과
+  남은 일: 범위 밖 발견(plan.md 0절 표 — deletePost, createReply, refresh, adminUpdateZone/updateZone 잔량 덮어쓰기,
+        admitNextUser, expireDisconnect), 백엔드 ESLint 설정 부재, README 갱신(문안 제안 상태)
