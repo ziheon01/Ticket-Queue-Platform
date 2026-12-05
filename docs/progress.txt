@@ -432,3 +432,30 @@ Known Issues (추후 수정 필요):
     참고: "extendedAt 2회 기록" 단언은 수정 전 코드에서도 0회 검출 — 두 쓰기가 모두 끝난 뒤 스냅샷을 읽어 값이 같아짐.
           관찰 기반 단언이라 검출력이 약함. 연장 1회 보장은 "1건만 200" 단언이 실질적으로 담당
 다음: 4단계(expireReservation → handleWebhook → cancelReservation → extendReservation 전환)
+[2026-12-05] 동시성 수정 4단계 완료 (typecheck 통과, 전체 85/85 통과 = 기존 77 + 신규 8, 프로세스 정상 종료).
+  사전 반영: AC21 "extendedAt 1회 기록" 단언 삭제(수정 전에도 검출 0회), 유지 단언: 1건만 200 / _ext job 1개 / lock TTL ≤ 300
+             transitionFromPending: CONFIRMED에서 결제 레코드 갱신 0건이면 예외 → 트랜잭션 롤백,
+               EXPIRED/CANCELLED에서 0건이면 진행 + logger.warn({ reservationId })
+             보조 테스트 2개 추가 (결제 레코드 없는 PENDING 예매): DONE webhook → 500 + PENDING 유지 + 잔량 불변 /
+               만료 → EXPIRED + logger.warn(reservationId). 단, DONE 쪽은 수정 전 코드에서도 payment.update P2025로
+               롤백돼 통과했음(회귀 방지 목적)
+  호출부 전환과 단일 파일(reservation.concurrency.test.ts) 결과, AC16~AC21 각 20회 중 실패 수:
+    4-1 expireReservation 전환        : AC16 20 / AC17 20 / AC18 20 / AC19 20 / AC20 20 / AC21 20 (상대편이 아직 check-then-act)
+    4-2 handleWebhook 전환            : AC16 0 / AC17 20 / AC18 0 / AC19 20 / AC20 20 / AC21 20
+    4-3 cancelReservation 전환        : AC16 0 / AC17 0 / AC18 0 / AC19 0 / AC20 20 / AC21 20
+    4-4 extendReservation 전환        : 전부 0 (reservation.test.ts 기존 17/17은 매 단계 통과)
+  수정 후 최종 결과 (4-4 이후, q = 2매):
+    AC16 DONE webhook ∥ 만료     : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC17 DONE webhook ∥ 취소     : 0/20 실패, 최종 상태 CONFIRMED 20회
+    AC18 FAILED webhook ∥ 만료   : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC19 취소 ∥ 만료             : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC20 연장 ∥ 만료             : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC21 연장 2건 동시           : 0/20 실패, 최종 상태 PENDING 20회
+  한계: 모든 시나리오에서 이긴 쪽이 매번 같음 (만료를 함수로 직접 호출해 HTTP보다 먼저 쓰기 때문). 즉 AC16의 CONFIRMED 분기,
+        AC17의 CANCELLED 분기, AC20의 "연장 200 → PENDING" 분기는 동시 실행 상황에서 아직 실행되지 않음 → 순서 뒤집기 보강 제안
+  구현: worker — ExpiryJobKind('original'|'extended'), expiryJobId(), removeReservationExpiryJobs(), expireReservation은
+        transitionFromPending(EXPIRED, requireNotExtended = original) 성공 시에만 재고 복구 → 다른 쪽 job 제거 → 입장 → 알림
+        service — handleWebhook/cancelReservation 전이 성공 시에만 재고 복구·job 제거, 취소는 상태 변경 후 재고 복구,
+        extendReservation은 _ext job add → claimExtension → extendLock(실패 400) → 원래 job 제거 순서
+        (_ext job ID 도입은 plan상 5단계였으나 extend 전환에 필요해 4단계에서 함께 적용. best-effort 제거와 AC25는 5단계)
+다음: 5단계(job 제거 best-effort + AC25) — 순서 뒤집기 보강 여부 확인 후

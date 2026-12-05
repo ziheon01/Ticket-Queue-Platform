@@ -1,7 +1,8 @@
 import { Queue, Worker } from 'bullmq';
-import { releaseStock, updateReservationStatus, updatePaymentStatus, findReservationById } from '../../repositories/reservation.repository';
+import { releaseStock, transitionFromPending } from '../../repositories/reservation.repository';
 import { admitNextUser } from '../../services/queue.service';
 import { io } from '../../utils/socket';
+import logger from '../../utils/logger';
 
 const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6380';
 const url = new URL(redisUrl);
@@ -16,47 +17,77 @@ export const QUEUE_RESERVATION_EXPIRY = 'reservation-expiry';
 
 export const expiryQueue = new Queue(QUEUE_RESERVATION_EXPIRY, { connection });
 
+/** original: 예매 생성 시 등록한 job / extended: 결제 시간 연장 시 등록한 job */
+export type ExpiryJobKind = 'original' | 'extended';
+
 export interface ReservationExpiryPayload {
   reservationId: string;
   concertZoneId: string;
   userId: string;
   concertId: string;
   quantity: number;
+  /** 없으면 original (필드 추가 전에 등록된 job 호환) */
+  jobKind?: ExpiryJobKind;
+}
+
+/** BullMQ job ID에는 ':' 사용 불가 → '_' 구분자 */
+export function expiryJobId(reservationId: string, kind: ExpiryJobKind): string {
+  return kind === 'extended' ? `expiry_${reservationId}_ext` : `expiry_${reservationId}`;
 }
 
 export async function addReservationExpiryJob(payload: ReservationExpiryPayload): Promise<void> {
+  const kind = payload.jobKind ?? 'original';
   await expiryQueue.add('expire', payload, {
-    jobId: `expiry_${payload.reservationId}`,
+    jobId: expiryJobId(payload.reservationId, kind),
     delay: 300_000, // 5분
     removeOnComplete: 5,
     removeOnFail: 5,
   });
 }
 
-export async function removeReservationExpiryJob(reservationId: string): Promise<void> {
-  const job = await expiryQueue.getJob(`expiry_${reservationId}`);
+export async function removeReservationExpiryJob(
+  reservationId: string,
+  kind: ExpiryJobKind = 'original',
+): Promise<void> {
+  const job = await expiryQueue.getJob(expiryJobId(reservationId, kind));
   if (job) await job.remove();
+}
+
+/** 원래 job과 연장 job을 모두 제거 */
+export async function removeReservationExpiryJobs(reservationId: string): Promise<void> {
+  await removeReservationExpiryJob(reservationId, 'original');
+  await removeReservationExpiryJob(reservationId, 'extended');
 }
 
 /** 결제 타이머 만료 처리 (Worker에서 분리 — 테스트에서 직접 호출 가능) */
 export async function expireReservation(payload: ReservationExpiryPayload): Promise<void> {
-  const { reservationId, concertZoneId, userId, concertId, quantity } = payload;
+  const kind = payload.jobKind ?? 'original';
 
-  const reservation = await findReservationById(reservationId);
-  if (!reservation || reservation.status !== 'PENDING') return;
+  // PENDING일 때만 EXPIRED로 전이 (원래 job은 연장되지 않은 예매만 — 연장된 예매는 _ext job이 만료시킴)
+  const reservation = await transitionFromPending(payload.reservationId, {
+    to: 'EXPIRED',
+    requireNotExtended: kind === 'original',
+  });
+  if (!reservation) return; // 이미 확정/취소/만료됐거나, 연장된 예매 → 아무것도 하지 않음
 
-  // DB 상태 업데이트
-  await updateReservationStatus(reservationId, 'EXPIRED');
-  await updatePaymentStatus(reservationId, 'FAILED');
+  // 전이에 성공한 쪽만 재고 복구 (payload가 아니라 DB 값 사용)
+  try {
+    await releaseStock(reservation.concertZoneId, reservation.userId, reservation.quantity);
+  } catch (err) {
+    logger.error(
+      { err, reservationId: reservation.id, concertZoneId: reservation.concertZoneId },
+      '[expireReservation] EXPIRED 전이 후 재고 복구 실패 — 재고 유실 가능성',
+    );
+  }
 
-  // Redis 재고 복구
-  await releaseStock(concertZoneId, userId, quantity);
+  // 남은 다른 만료 job 제거 (자기 자신은 Worker가 처리 중이라 제거하지 않음)
+  await removeReservationExpiryJob(reservation.id, kind === 'original' ? 'extended' : 'original');
 
   // 다음 대기자 입장 처리
-  await admitNextUser(concertId);
+  await admitNextUser(reservation.concertId);
 
   // WebSocket: 만료 알림
-  io?.to(`user:${userId}`).emit('queue:expired');
+  io?.to(`user:${reservation.userId}`).emit('queue:expired');
 }
 
 export function startReservationExpiryWorker(): Worker {

@@ -2,7 +2,11 @@ import { AppError } from '../utils/errors';
 import { isAdmitted, deleteAdmittedKey } from '../repositories/queue.repository';
 import * as reservationRepo from '../repositories/reservation.repository';
 import type { CreateReservationInput, TossWebhookBody } from '../dtos/reservation.dto';
-import { addReservationExpiryJob, removeReservationExpiryJob } from '../queues/workers/reservation.worker';
+import {
+  addReservationExpiryJob,
+  removeReservationExpiryJob,
+  removeReservationExpiryJobs,
+} from '../queues/workers/reservation.worker';
 import { io } from '../utils/socket';
 import logger from '../utils/logger';
 
@@ -92,21 +96,19 @@ export async function cancelReservation(reservationId: string, requesterId: stri
   const reservation = await reservationRepo.findReservationById(reservationId);
   if (!reservation) throw new AppError(404, '예매를 찾을 수 없습니다');
   if (reservation.userId !== requesterId) throw new AppError(403, '접근 권한이 없습니다');
-  if (reservation.status !== 'PENDING') throw new AppError(400, '결제 대기 중인 예매만 취소할 수 있습니다');
 
-  // Redis 선점 해제 + 재고 복구
-  await reservationRepo.releaseStock(
-    reservation.concertZoneId,
-    requesterId,
-    reservation.quantity,
-  );
+  // 상태 변경을 먼저: PENDING일 때만 CANCELLED (동시에 확정/만료되면 null)
+  const cancelled = await reservationRepo.transitionFromPending(reservationId, {
+    to: 'CANCELLED',
+    paymentStatus: 'CANCELLED',
+  });
+  if (!cancelled) throw new AppError(400, '결제 대기 중인 예매만 취소할 수 있습니다');
 
-  // BullMQ 만료 job 취소
-  await removeReservationExpiryJob(reservationId);
+  // 전이에 성공한 쪽만 Redis 선점 해제 + 재고 복구
+  await releaseStockOrLog(cancelled, 'cancelReservation');
 
-  // DB 상태 업데이트
-  await reservationRepo.updateReservationStatus(reservationId, 'CANCELLED');
-  await reservationRepo.updatePaymentStatus(reservationId, 'CANCELLED');
+  // BullMQ 만료 job 취소 (원래 + 연장)
+  await removeReservationExpiryJobs(reservationId);
 }
 
 export async function extendReservation(reservationId: string, requesterId: string) {
@@ -120,21 +122,31 @@ export async function extendReservation(reservationId: string, requesterId: stri
   if (ttl < 0) throw new AppError(400, '선점이 이미 만료되었습니다');
   if (ttl > EXTEND_THRESHOLD) throw new AppError(400, `결제 시간이 ${ttl}초 남았습니다. 1분 이하일 때만 연장 가능합니다`);
 
-  // Redis lock TTL 연장
-  await reservationRepo.extendLock(reservation.concertZoneId, requesterId, EXTEND_TTL);
-
-  // BullMQ job 교체 (기존 제거 → 새 delayed job 등록)
-  await removeReservationExpiryJob(reservationId);
+  // 1) 연장 만료 job(_ext)을 먼저 등록 — 이후 어느 단계에서 실패해도 만료 job이 최소 하나는 남는다.
+  //    권한 확보에 실패해도 지우지 않는다 (동시 연장에서 진 쪽이 이긴 쪽의 같은 jobId job을 지우는 것 방지)
   await addReservationExpiryJob({
     reservationId: reservation.id,
     concertZoneId: reservation.concertZoneId,
     userId: requesterId,
     concertId: reservation.concertZone.concertId,
     quantity: reservation.quantity,
+    jobKind: 'extended',
   });
 
-  // extendedAt 기록
-  await reservationRepo.updateReservationStatus(reservationId, 'PENDING', new Date());
+  // 2) 연장 권한 확보: PENDING & 미연장일 때만 extendedAt 기록 (원래 job의 만료 전이와 상호 배제)
+  const claimed = await reservationRepo.claimExtension(reservationId, new Date());
+  if (!claimed) {
+    const current = await reservationRepo.findReservationById(reservationId);
+    if (!current || current.status !== 'PENDING') throw new AppError(400, '결제 대기 중인 예매가 아닙니다');
+    throw new AppError(409, '이미 결제 시간을 연장하셨습니다');
+  }
+
+  // 3) Redis lock TTL 연장. lock이 이미 없으면 400 (이 예매는 _ext job이 만료시킨다)
+  const extended = await reservationRepo.extendLock(reservation.concertZoneId, requesterId, EXTEND_TTL);
+  if (!extended) throw new AppError(400, '선점이 이미 만료되었습니다');
+
+  // 4) 원래 만료 job 제거 (남아 있어도 연장된 예매는 만료시키지 못함)
+  await removeReservationExpiryJob(reservationId, 'original');
 
   // WebSocket: 연장된 타이머 전송
   io?.to(`user:${requesterId}`).emit('queue:extended', { remainSeconds: EXTEND_TTL });
@@ -144,48 +156,58 @@ export async function extendReservation(reservationId: string, requesterId: stri
 
 export async function handleWebhook(body: TossWebhookBody) {
   const reservationId = body.orderId;
-  const reservation = await reservationRepo.findReservationById(reservationId);
-  if (!reservation) throw new AppError(404, '예매를 찾을 수 없습니다');
-
-  // 이미 최종 상태인 경우 멱등성 보장 (재시도 Webhook 중복 처리 방지)
-  if (reservation.status !== 'PENDING') return;
 
   if (body.status === 'DONE') {
-    await reservationRepo.updateReservationAndPaymentInTx(
-      reservationId,
-      'CONFIRMED',
-      'DONE',
-      body.paymentKey,
-      new Date(),
+    // PENDING일 때만 확정 (예매·결제 상태 + DB 잔량 차감을 한 트랜잭션에서)
+    const confirmed = await reservationRepo.transitionFromPending(reservationId, {
+      to: 'CONFIRMED',
+      paymentKey: body.paymentKey,
+      paidAt: new Date(),
+    });
+    if (confirmed) {
+      // Redis lock 해제 (재고는 차감된 상태 유지)
+      await reservationRepo.deleteLock(confirmed.concertZoneId, confirmed.userId);
+      // BullMQ 만료 job 취소 (원래 + 연장)
+      await removeReservationExpiryJobs(reservationId);
+      return;
+    }
+    await ensureReservationExists(reservationId);
+    // 이미 최종 상태 → 멱등 처리 (종료된 예매에 온 DONE 기록은 6단계에서 추가)
+    return;
+  }
+
+  if (body.status === 'CANCELLED' || body.status === 'FAILED' || body.status === 'EXPIRED') {
+    const target =
+      body.status === 'EXPIRED'
+        ? ({ to: 'EXPIRED', requireNotExtended: false } as const)
+        : ({ to: 'CANCELLED', paymentStatus: body.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED' } as const);
+    const released = await reservationRepo.transitionFromPending(reservationId, target);
+    if (released) {
+      // 전이에 성공한 쪽만 재고 복구
+      await releaseStockOrLog(released, 'handleWebhook');
+      await removeReservationExpiryJobs(reservationId);
+      return;
+    }
+    await ensureReservationExists(reservationId);
+  }
+}
+
+async function ensureReservationExists(reservationId: string): Promise<void> {
+  const reservation = await reservationRepo.findReservationById(reservationId);
+  if (!reservation) throw new AppError(404, '예매를 찾을 수 없습니다');
+}
+
+/** 상태 전이 커밋 후 Redis 재고 복구. 실패하면 재고 유실 가능성을 기록한다 (DB·Redis는 한 트랜잭션으로 묶을 수 없음) */
+async function releaseStockOrLog(
+  reservation: reservationRepo.TransitionedReservation,
+  caller: string,
+): Promise<void> {
+  try {
+    await reservationRepo.releaseStock(reservation.concertZoneId, reservation.userId, reservation.quantity);
+  } catch (err) {
+    logger.error(
+      { err, reservationId: reservation.id, concertZoneId: reservation.concertZoneId },
+      `[${caller}] 상태 전이 후 재고 복구 실패 — 재고 유실 가능성`,
     );
-
-    // DB remainQuantity 차감 (Redis와 이중 관리: DB 최종 확정값 반영)
-    await reservationRepo.decrementZoneRemainQuantity(
-      reservation.concertZoneId,
-      reservation.quantity,
-    );
-
-    // Redis lock 해제 (재고는 차감된 상태 유지)
-    await reservationRepo.deleteLock(reservation.concertZoneId, reservation.userId);
-
-    // BullMQ 만료 job 취소
-    await removeReservationExpiryJob(reservationId);
-  } else if (body.status === 'CANCELLED' || body.status === 'FAILED' || body.status === 'EXPIRED') {
-    const reservationStatus = body.status === 'EXPIRED' ? 'EXPIRED' : 'CANCELLED';
-    const paymentStatus = body.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
-    await reservationRepo.updateReservationAndPaymentInTx(
-      reservationId,
-      reservationStatus,
-      paymentStatus,
-    );
-
-    // 재고 복구
-    await reservationRepo.releaseStock(
-      reservation.concertZoneId,
-      reservation.userId,
-      reservation.quantity,
-    );
-
-    await removeReservationExpiryJob(reservationId);
   }
 }

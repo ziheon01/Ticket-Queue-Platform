@@ -18,6 +18,7 @@ import {
   expiryQueue,
   type ReservationExpiryPayload,
 } from '../../src/queues/workers/reservation.worker';
+import logger from '../../src/utils/logger';
 import { closeTestConnections } from '../testTeardown';
 
 jest.setTimeout(180_000);
@@ -172,6 +173,7 @@ async function readState(reservationId: string, zoneId: string): Promise<State> 
     redis.get(stockKey(zoneId)),
     redis.exists(lockKey(zoneId, userId)),
   ]);
+  lastFinalStatus = reservation.status;
   return {
     status: reservation.status,
     extendedAt: reservation.extendedAt,
@@ -256,28 +258,41 @@ interface ScenarioSummary {
   반복: number;
   실패: number;
   사유: Record<string, number>;
+  최종상태: Record<string, number>;
 }
+
+/** 반복마다 최종 예매 상태를 기록 (어느 쪽이 이겼는지 분포 확인용) */
+let lastFinalStatus = '';
 
 async function runScenario(
   name: string,
   iterate: (i: number) => Promise<string[]>,
 ): Promise<ScenarioSummary> {
   const reasons: Record<string, number> = {};
+  const finals: Record<string, number> = {};
   let failed = 0;
   for (let i = 0; i < REPEAT; i++) {
+    lastFinalStatus = '(확인 전 예외)';
     let labels: string[];
     try {
       labels = await iterate(i);
     } catch (err) {
       labels = [`반복 실행 예외: ${err instanceof Error ? err.message : String(err)}`];
     }
+    finals[lastFinalStatus] = (finals[lastFinalStatus] ?? 0) + 1;
     const unique = [...new Set(labels)];
     if (unique.length > 0) {
       failed++;
       for (const l of unique) reasons[l] = (reasons[l] ?? 0) + 1;
     }
   }
-  const summary: ScenarioSummary = { 시나리오: name, 반복: REPEAT, 실패: failed, 사유: reasons };
+  const summary: ScenarioSummary = {
+    시나리오: name,
+    반복: REPEAT,
+    실패: failed,
+    사유: reasons,
+    최종상태: finals,
+  };
   // 결과 기록용 (progress.txt 작성 시 참고)
   console.log(`[CONCURRENCY] ${JSON.stringify(summary)}`);
   return summary;
@@ -442,18 +457,7 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
   await redis.expire(lockKey(zoneId, userId), 55);
   const gapBefore = await invariantGap(zoneId);
 
-  // 200 응답이 도착한 시점의 extendedAt을 기록 → 최종 값과 다르면 다른 요청이 한 번 더 기록한 것
-  const extendedAtAt200: (number | null)[] = [];
-  const withSnapshot = (p: ReturnType<typeof sendExtend>) =>
-    p.then(async (res) => {
-      if (res.status === 200) {
-        const r = await prisma.reservation.findUniqueOrThrow({ where: { id } });
-        extendedAtAt200.push(r.extendedAt?.getTime() ?? null);
-      }
-      return res;
-    });
-
-  const [a, b] = await Promise.allSettled([withSnapshot(sendExtend(id)), withSnapshot(sendExtend(id))]);
+  const [a, b] = await Promise.allSettled([sendExtend(id), sendExtend(id)]);
   const sa = describeOutcome(a, '연장 요청 A', f);
   const sb = describeOutcome(b, '연장 요청 B', f);
   const codes = [sa, sb];
@@ -469,9 +473,7 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
   if (after.status !== 'PENDING') f.push(`최종 상태 ${after.status} (기대 PENDING)`);
   if (!after.extendedAt) f.push('extendedAt 없음');
 
-  // 연장이 한 번만 적용됐는지 직접 확인 (결정 1)
-  const finalExtendedAt = after.extendedAt?.getTime() ?? null;
-  if (extendedAtAt200.some((t) => t !== finalExtendedAt)) f.push('extendedAt이 2회 기록됨');
+  // 연장이 한 번만 적용됐는지 관찰 가능한 결과로 확인 (결정 1)
   const ttl = await redis.ttl(lockKey(zoneId, userId));
   if (ttl > 300) f.push(`lock TTL ${ttl}초 (300초 초과 — 두 번 연장됨)`);
   const extJobs = (await expiryQueue.getDelayed()).filter(
@@ -481,6 +483,46 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
   if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
   return f;
 }
+
+// ──────────────────────────────────────────
+// 보조: 결제 레코드 없는 상태 전이 (createReservation 도중 Payment 생성 전 구간)
+// ──────────────────────────────────────────
+
+describe('결제 레코드가 없는 PENDING 예매의 상태 전이', () => {
+  /** Payment 없이 PENDING 예매만 만든다 (createReservation이 createPayment 전에 멈춘 상태를 재현) */
+  async function createPendingWithoutPayment(zoneId: string): Promise<string> {
+    const r = await prisma.reservation.create({
+      data: { userId, concertZoneId: zoneId, quantity: QTY, totalPrice: PRICE * QTY, status: 'PENDING' },
+    });
+    return r.id;
+  }
+
+  it('DONE webhook → 확정하지 않고 롤백 (PENDING 유지, DB 잔량 변화 없음)', async () => {
+    const zoneId = await createZone('NOPAY-DONE');
+    const id = await createPendingWithoutPayment(zoneId);
+    const remainBefore = (await prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } })).remainQuantity;
+
+    const res = await sendWebhook(id, 'DONE', 'pk_nopay_done');
+
+    expect(res.status).toBe(500);
+    const reservation = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+    expect(reservation.status).toBe('PENDING');
+    const remainAfter = (await prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } })).remainQuantity;
+    expect(remainAfter).toBe(remainBefore);
+  });
+
+  it('만료 처리 → EXPIRED로 전이하고 logger.warn에 reservationId를 남김', async () => {
+    const zoneId = await createZone('NOPAY-EXP');
+    const id = await createPendingWithoutPayment(zoneId);
+    const warnSpy = jest.spyOn(logger, 'warn');
+
+    await expireReservation(expiryPayload(id, zoneId));
+
+    const reservation = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+    expect(reservation.status).toBe('EXPIRED');
+    expect(warnSpy).toHaveBeenCalledWith(expect.objectContaining({ reservationId: id }), expect.any(String));
+  });
+});
 
 // ──────────────────────────────────────────
 // AC16~AC21: Promise.all 동시 실행 ×20

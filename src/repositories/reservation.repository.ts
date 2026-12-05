@@ -1,5 +1,6 @@
 import { prisma } from '../utils/prisma';
 import { redis } from '../utils/redis';
+import logger from '../utils/logger';
 import type { CreateReservationInput } from '../dtos/reservation.dto';
 
 // ── Redis Key helpers ────────────────────────────────────
@@ -195,16 +196,29 @@ export async function transitionFromPending(
     const { count } = await tx.reservation.updateMany({ where, data: { status: target.to } });
     if (count === 0) return null;
 
-    // Payment 레코드가 아직 없을 수 있는 구간(createReservation 도중)에서도 실패하지 않도록 updateMany 사용
+    // Payment 레코드는 createReservation 도중 아직 없을 수 있다.
+    // - 확정: 결제 레코드 없는 확정은 허용하지 않음 → 예외로 트랜잭션 전체 롤백 (PENDING 유지)
+    // - 만료/취소: 예매 상태 전이는 진행하되 기록을 남김
     if (target.to === 'CONFIRMED') {
-      await tx.payment.updateMany({
+      const payment = await tx.payment.updateMany({
         where: { reservationId: id },
         data: { status: 'DONE', paymentKey: target.paymentKey, paidAt: target.paidAt },
       });
-    } else if (target.to === 'EXPIRED') {
-      await tx.payment.updateMany({ where: { reservationId: id }, data: { status: 'FAILED' } });
+      if (payment.count === 0) {
+        throw new Error(`[transitionFromPending] 결제 레코드가 없어 확정할 수 없습니다 (reservationId: ${id})`);
+      }
     } else {
-      await tx.payment.updateMany({ where: { reservationId: id }, data: { status: target.paymentStatus } });
+      const paymentStatus = target.to === 'EXPIRED' ? 'FAILED' : target.paymentStatus;
+      const payment = await tx.payment.updateMany({
+        where: { reservationId: id },
+        data: { status: paymentStatus },
+      });
+      if (payment.count === 0) {
+        logger.warn(
+          { reservationId: id, to: target.to },
+          '[transitionFromPending] 결제 레코드 없이 예매 상태만 전이함',
+        );
+      }
     }
 
     const reservation = await tx.reservation.findUniqueOrThrow({

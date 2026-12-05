@@ -153,7 +153,7 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
 | AC18 | FAILED webhook ∥ `expireReservation` ×20 | 최종 상태가 CANCELLED 또는 EXPIRED 중 하나. **Redis 재고 복구가 정확히 1회** (두 번 복구 없음). 재고 불변식 성립 |
 | AC19 | 사용자 취소 ∥ `expireReservation` ×20 | 정확히 한쪽만 반영됨. 재고 복구 정확히 1회. 재고 불변식 성립 |
 | AC20 | 연장 ∥ `expireReservation` ×20 (lock TTL ≤ 60 상태로 준비) | 최종 상태가 EXPIRED이면 이후 **PENDING으로 되살아나지 않음**. 연장 응답이 200이면 상태 PENDING·extendedAt 설정. 재고 불변식 성립 |
-| AC21 | 동일 예매 연장 2건 동시 ×20 | 정확히 1건만 200, 나머지는 409 또는 400 (2단계 후 결정: 이긴 쪽이 TTL을 300초로 늘린 뒤 진 쪽이 TTL 검사에서 400을 받는 순서가 정상적으로 생김). **연장이 한 번만 적용됐는지 직접 확인**: extendedAt 1회만 기록(연장 직후 값과 최종 값이 같음), lock TTL ≤ 300초, `expiry_{id}_ext` job이 정확히 1개 |
+| AC21 | 동일 예매 연장 2건 동시 ×20 | 정확히 1건만 200, 나머지는 409 또는 400 (2단계 후 결정: 이긴 쪽이 TTL을 300초로 늘린 뒤 진 쪽이 TTL 검사에서 400을 받는 순서가 정상적으로 생김). **연장이 한 번만 적용됐는지 관찰 가능한 결과로 확인**: lock TTL ≤ 300초, `expiry_{id}_ext` job이 정확히 1개. ("extendedAt 1회 기록" 단언은 수정 전 코드에서도 검출 0회라 검증력이 없어 삭제. 구현 호출 횟수 spy는 쓰지 않음) |
 | AC22 | EXPIRED(또는 CANCELLED) 예매에 DONE webhook | 200, Reservation 상태는 EXPIRED 그대로, **Payment status는 FAILED 그대로이고 paymentKey만 저장됨**, remainQuantity·Redis 재고 변화 없음, `logger.error`가 reservationId·paymentKey와 함께 1회 호출됨 (spy) |
 | AC23 | CONFIRMED 예매에 DONE webhook 재전송 | 200, 아무 변화 없음, `logger.error` 호출 없음 (정상 멱등 회귀 방지) |
 | AC24 | Authorization 헤더 로그 미기록 | (a) webhook 요청: 컨트롤러 로그 호출 인자 어디에도 헤더 값이 없음 (logger spy). (b) 일반 인증 API 요청(예: `GET /api/reservations`): pino 출력 스트림을 캡처해 Bearer 토큰 문자열이 없고 `[Redacted]`로 치환됐는지 확인 |
