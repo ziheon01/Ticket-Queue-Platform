@@ -38,28 +38,32 @@ export async function removeReservationExpiryJob(reservationId: string): Promise
   if (job) await job.remove();
 }
 
+/** 결제 타이머 만료 처리 (Worker에서 분리 — 테스트에서 직접 호출 가능) */
+export async function expireReservation(payload: ReservationExpiryPayload): Promise<void> {
+  const { reservationId, concertZoneId, userId, concertId, quantity } = payload;
+
+  const reservation = await findReservationById(reservationId);
+  if (!reservation || reservation.status !== 'PENDING') return;
+
+  // DB 상태 업데이트
+  await updateReservationStatus(reservationId, 'EXPIRED');
+  await updatePaymentStatus(reservationId, 'FAILED');
+
+  // Redis 재고 복구
+  await releaseStock(concertZoneId, userId, quantity);
+
+  // 다음 대기자 입장 처리
+  await admitNextUser(concertId);
+
+  // WebSocket: 만료 알림
+  io?.to(`user:${userId}`).emit('queue:expired');
+}
+
 export function startReservationExpiryWorker(): Worker {
   const worker = new Worker(
     QUEUE_RESERVATION_EXPIRY,
     async (job) => {
-      const { reservationId, concertZoneId, userId, concertId, quantity } =
-        job.data as ReservationExpiryPayload;
-
-      const reservation = await findReservationById(reservationId);
-      if (!reservation || reservation.status !== 'PENDING') return;
-
-      // DB 상태 업데이트
-      await updateReservationStatus(reservationId, 'EXPIRED');
-      await updatePaymentStatus(reservationId, 'FAILED');
-
-      // Redis 재고 복구
-      await releaseStock(concertZoneId, userId, quantity);
-
-      // 다음 대기자 입장 처리
-      await admitNextUser(concertId);
-
-      // WebSocket: 만료 알림
-      io?.to(`user:${userId}`).emit('queue:expired');
+      await expireReservation(job.data as ReservationExpiryPayload);
     },
     { connection },
   );
