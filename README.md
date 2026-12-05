@@ -154,8 +154,11 @@ return 1  -- 선점 성공
 ```
 
 Redis Keyspace Notification 없이 BullMQ delayed job이 TTL 역할 대체.
-토스 측에서 자체적으로 `EXPIRED` Webhook을 보내는 경우도 있어, 어느 쪽이 먼저 도착하든
-멱등성 체크(`status !== PENDING → return`)로 중복 처리를 막는다.
+토스 측에서 자체적으로 `EXPIRED` Webhook을 보내는 경우도 있어, 만료 워커·Webhook·사용자 취소·결제 시간 연장이
+동시에 도착할 수 있다. 모든 상태 전이는 `UPDATE … WHERE status = 'PENDING'` 조건부 갱신(`transitionFromPending`)으로
+처리해 **동시 요청 중 정확히 하나만 반영**되고, 재고 복구·lock 해제·job 제거는 전이에 성공한 쪽만 수행한다.
+연장된 예매는 연장 전용 만료 job(`expiry_{id}_ext`)만 만료시킬 수 있다.
+이미 만료·취소된 예매에 결제 완료가 도착하면 에러 로그와 함께 paymentKey를 기록해 환불 대상을 추적한다.
 
 ### 4. DB + Redis 이중 재고 관리
 
@@ -479,7 +482,8 @@ client/src/                   # 프론트엔드
 └── lib/              공통 유틸 (cn 등)
 
 tests/
-└── integration/      Supertest 통합 테스트 (5 suites, 77 cases)
+└── integration/      Supertest 통합 테스트 (6 suites, 98 cases)
+    └── reservation.concurrency.test.ts   예매 상태 전이 동시성 (20회 반복 + 재고 불변식)
 
 prisma/
 └── schema.prisma
@@ -555,7 +559,7 @@ ngrok http 3001
 ## 테스트
 
 ```bash
-# 전체 테스트 (5 suites, 77 cases)
+# 전체 테스트 (6 suites, 98 cases)
 npm test
 
 # 단일 파일

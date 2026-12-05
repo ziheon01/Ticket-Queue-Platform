@@ -389,4 +389,190 @@ Known Issues (추후 수정 필요):
        afterAll에서 `ioServer.close()`로 정리 (httpServer도 함께 닫힘)
   검증: npx jest 단독 실행 2회 반복 — 매번 5s~7s 내 exit code 0으로 자연 종료, "did not exit" 경고 재발 없음,
         5 suites/77 tests 전부 통과. 더 이상 프로세스 kill로 우회할 필요 없음.
-다음: 사용자 지시 대기
+다음: 사용자 지시 대기[2026-12-05] 예매 상태 전이 동시성 수정 — 1·2단계 완료 (src 로직 변경 없음, typecheck 통과).
+  1단계: reservation.worker.ts 만료 처리 로직을 export async function expireReservation(payload)로 분리 (동작 동일).
+         전체 77/77 통과.
+  2단계(TDD Red): tests/integration/reservation.concurrency.test.ts 신규 — AC16~AC21, 시나리오별 Promise.all ×20.
+         (기존 reservation.test.ts의 afterEach가 공용 구역 재고를 리셋해 불변식 누적 검증과 맞지 않아 파일 분리)
+         판정: 매 반복마다 최종 상태별 기대값(Payment 상태, Redis 재고 변화, DB 잔량 변화, lock) +
+               재고 불변식(Redis 재고 = DB remainQuantity − PENDING 수량 합)의 반복 전후 변화 여부
+         수정 전 결과 (q = 예매 수량 2매, 1차 = 단일 파일 실행 / 2차 = 전체 스위트 실행):
+           AC16 DONE webhook ∥ 만료: 1차 20/20 실패, 2차 20/20 실패
+             - "CONFIRMED인데 Redis 재고 +1q (기대 +0q)" 20회 (확정됐는데 만료 쪽이 재고 복구 → 초과 판매)
+             - "재고 불변식 깨짐" 20회
+             - (1차만) "CONFIRMED인데 Payment FAILED (기대 DONE)" 1회 (예매·결제 상태가 서로 다른 쪽 결과로 섞임)
+           AC17 DONE webhook ∥ 사용자 취소: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 DB 잔량 -1q (기대 +0q)" 20회 (확정 처리로 잔량 차감 후 취소가 상태를 덮어씀, 재고도 복구)
+             - "재고 불변식 깨짐" 20회
+           AC18 FAILED webhook ∥ 만료: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 Redis 재고 +2q (기대 +1q, 재고 복구 2회)" 20회
+             - "재고 불변식 깨짐" 20회
+           AC19 사용자 취소 ∥ 만료: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 Redis 재고 +2q (기대 +1q, 재고 복구 2회)" 20회
+             - "재고 불변식 깨짐" 20회
+           AC20 연장 ∥ 만료: 1차 20/20, 2차 20/20
+             - "EXPIRED 예매가 PENDING으로 되살아남" 20회 (+ 같은 반복에서 Payment FAILED, Redis 재고 +1q, lock 없음)
+             - "재고 불변식 깨짐" 20회
+           AC21 연장 2건 동시: 1차 20/20, 2차 20/20
+             - "연장 2건 모두 200 (연장 2회 적용)" 1차 20회 / 2차 19회
+             - (2차만) "진 쪽 연장 응답 400 (기대 409)" 1회 — 이긴 쪽이 lock TTL을 300초로 늘린 뒤 진 쪽이 TTL 검사에서
+               400을 받은 경우. 수정 후에도 일어날 수 있는 순서라 AC21 기대값 확정 필요 (사용자 확인 대기)
+         U2(spyOn 지연 주입): 6개 시나리오 모두 Promise.all만으로 재현돼 추가하지 않음.
+         전체 스위트: 83개 중 신규 6개 실패(의도된 Red), 기존 77개 통과, 프로세스 정상 종료.
+다음: 3단계(repository 전이 함수) — AC20·AC21 설계 확인 후 진행
+[2026-12-05] 동시성 수정 3단계 완료 (typecheck 통과, 기존 77/77 통과, 신규 6개는 아직 호출부 미전환이라 Red 유지).
+  plan.md: 보완 2-2(원래 job 만료 조건 extendedAt IS NULL, 연장 순서 _ext add → claim → lock 연장 → 원래 job 제거),
+           AC21 기대값 "1건만 200, 나머지 409 또는 400" + 1회 적용 단언, AC25-d 추가
+  repository: transitionFromPending(id, target) — 인터랙티브 트랜잭션 안에서 updateMany(status=PENDING[, extendedAt=null])
+              count=1일 때만 Payment 상태(+확정 시 paymentKey/paidAt)와 확정 시 DB 잔량 차감까지 처리, 전이된 예매(DB 값) 반환
+              claimExtension(id, at) — PENDING & extendedAt null일 때만 extendedAt 기록
+              extendLock — EXPIRE 결과를 boolean으로 반환 (lock 없으면 false)
+  AC21 테스트 보강: extendedAt 1회 기록(200 응답 시점 값 = 최종 값), lock TTL ≤ 300, _ext job 정확히 1개
+    현재 결과 20/20 실패: "연장 2건 모두 200" 20회, "_ext 만료 job 0개" 20회.
+    참고: "extendedAt 2회 기록" 단언은 수정 전 코드에서도 0회 검출 — 두 쓰기가 모두 끝난 뒤 스냅샷을 읽어 값이 같아짐.
+          관찰 기반 단언이라 검출력이 약함. 연장 1회 보장은 "1건만 200" 단언이 실질적으로 담당
+다음: 4단계(expireReservation → handleWebhook → cancelReservation → extendReservation 전환)
+[2026-12-05] 동시성 수정 4단계 완료 (typecheck 통과, 전체 85/85 통과 = 기존 77 + 신규 8, 프로세스 정상 종료).
+  사전 반영: AC21 "extendedAt 1회 기록" 단언 삭제(수정 전에도 검출 0회), 유지 단언: 1건만 200 / _ext job 1개 / lock TTL ≤ 300
+             transitionFromPending: CONFIRMED에서 결제 레코드 갱신 0건이면 예외 → 트랜잭션 롤백,
+               EXPIRED/CANCELLED에서 0건이면 진행 + logger.warn({ reservationId })
+             보조 테스트 2개 추가 (결제 레코드 없는 PENDING 예매): DONE webhook → 500 + PENDING 유지 + 잔량 불변 /
+               만료 → EXPIRED + logger.warn(reservationId). 단, DONE 쪽은 수정 전 코드에서도 payment.update P2025로
+               롤백돼 통과했음(회귀 방지 목적)
+  호출부 전환과 단일 파일(reservation.concurrency.test.ts) 결과, AC16~AC21 각 20회 중 실패 수:
+    4-1 expireReservation 전환        : AC16 20 / AC17 20 / AC18 20 / AC19 20 / AC20 20 / AC21 20 (상대편이 아직 check-then-act)
+    4-2 handleWebhook 전환            : AC16 0 / AC17 20 / AC18 0 / AC19 20 / AC20 20 / AC21 20
+    4-3 cancelReservation 전환        : AC16 0 / AC17 0 / AC18 0 / AC19 0 / AC20 20 / AC21 20
+    4-4 extendReservation 전환        : 전부 0 (reservation.test.ts 기존 17/17은 매 단계 통과)
+  수정 후 최종 결과 (4-4 이후, q = 2매):
+    AC16 DONE webhook ∥ 만료     : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC17 DONE webhook ∥ 취소     : 0/20 실패, 최종 상태 CONFIRMED 20회
+    AC18 FAILED webhook ∥ 만료   : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC19 취소 ∥ 만료             : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC20 연장 ∥ 만료             : 0/20 실패, 최종 상태 EXPIRED 20회
+    AC21 연장 2건 동시           : 0/20 실패, 최종 상태 PENDING 20회
+  한계: 모든 시나리오에서 이긴 쪽이 매번 같음 (만료를 함수로 직접 호출해 HTTP보다 먼저 쓰기 때문). 즉 AC16의 CONFIRMED 분기,
+        AC17의 CANCELLED 분기, AC20의 "연장 200 → PENDING" 분기는 동시 실행 상황에서 아직 실행되지 않음 → 순서 뒤집기 보강 제안
+  구현: worker — ExpiryJobKind('original'|'extended'), expiryJobId(), removeReservationExpiryJobs(), expireReservation은
+        transitionFromPending(EXPIRED, requireNotExtended = original) 성공 시에만 재고 복구 → 다른 쪽 job 제거 → 입장 → 알림
+        service — handleWebhook/cancelReservation 전이 성공 시에만 재고 복구·job 제거, 취소는 상태 변경 후 재고 복구,
+        extendReservation은 _ext job add → claimExtension → extendLock(실패 400) → 원래 job 제거 순서
+        (_ext job ID 도입은 plan상 5단계였으나 extend 전환에 필요해 4단계에서 함께 적용. best-effort 제거와 AC25는 5단계)
+다음: 5단계(job 제거 best-effort + AC25) — 순서 뒤집기 보강 여부 확인 후
+[2026-12-05] 동시성 테스트 보강 — 양쪽 승리 경로 모두 검증 (테스트 코드만 변경, typecheck 통과, 전체 85/85 통과).
+  방식: AC16~AC20 각 20회 = 앞 10회 동시 출발(지연 0) + 뒤 10회 "원래 이기던 쪽"의 호출 시작만 지연
+        (src 변경·spyOn 없음. 테스트에서 setTimeout 후 호출 시작)
+        지연값(뒤 10회, 반복 순서대로): 2, 4, 6, 8, 10, 15, 20, 30, 40, 50 ms
+        늦춘 쪽: AC16·AC18·AC19·AC20은 만료 처리, AC17은 DONE webhook
+        단언 추가: 시나리오별 양쪽 최종 상태가 각각 1회 이상 (AC20은 "PENDING(연장 200)"과 "EXPIRED(연장 400)")
+        매 반복 상태 단언·재고 불변식 검사는 그대로 유지
+  결과 (3회 연속 실행, 모두 실패 0/20):
+    AC16 DONE ∥ 만료   : EXPIRED 10 / CONFIRMED 10 (3회 동일). 뒤집기 2ms부터 CONFIRMED
+    AC17 DONE ∥ 취소   : CONFIRMED 11 / CANCELLED 9 (3회 동일). 2ms는 CONFIRMED, 4ms부터 CANCELLED
+    AC18 FAILED ∥ 만료 : EXPIRED 10 / CANCELLED 10 (3회 동일). 2ms부터 CANCELLED
+    AC19 취소 ∥ 만료   : EXPIRED 11 / CANCELLED 9 (3회 동일). 2ms는 EXPIRED, 4ms부터 CANCELLED
+    AC20 연장 ∥ 만료   : EXPIRED(연장 400) 11·12·11 / PENDING(연장 200) 9·8·9
+                         → "연장 200 → PENDING 유지" 경로가 매 실행 8~9회 실제로 발생 (보완 2-2 상호 배제 확인)
+                         4ms만 실행마다 결과가 갈림(경계값). 2ms 이하 항상 EXPIRED, 6ms 이상 항상 PENDING
+    AC21 연장 2건      : PENDING 20 (변경 없음)
+  flaky 판단: 통과/실패는 3회 모두 동일. 분포가 바뀐 곳은 AC20 4ms 한 칸뿐이며, 두 결과 모두 단언을 만족하는 정상 결과
+        (승패가 갈리는 경계가 2~6ms 사이라는 뜻). 양쪽 결과 단언은 경계 바깥 값(0ms·50ms)으로도 충족되므로 지연값 여유 충분
+다음: 5단계(job 제거 best-effort + AC25)
+[2026-12-05] 동시성 수정 5단계 완료 — job 제거 best-effort + AC25 (typecheck 통과, 전체 89/89 통과 = 기존 77 + 신규 12).
+  구현: reservation.worker.ts removeReservationExpiryJob을 try/catch로 감싸 실패 시 logger.warn({ jobId, reservationId })만 남김
+        (removeReservationExpiryJobs·expireReservation·webhook·취소·연장 경로 모두 이 함수를 거침)
+  AC25 테스트 (reservation.concurrency.test.ts):
+    (a) 연장 200 후 expiry_{id}_ext job이 delayed 상태, jobKind 'extended'
+    (b) expiryQueue.getJob을 원래 job ID에 한해 실패시키는 장애 주입(BullMQ Queue 객체 spy) → 연장 200, ext job 존재,
+        남은 원래 job의 payload로 만료 실행 시 PENDING 유지·재고 불변
+    (c) ext job payload로 만료 2회 실행 → EXPIRED, 재고 +q 정확히 1회
+    (d) lock을 PEXPIRE 수 ms로 줄여 "TTL 검사 통과 → 권한 확보 → EXPIRE 시점 lock 없음 → 400" 상태를 재현
+        (PX 1~40ms 후보를 순서대로 시도해 400 + extendedAt 기록 + PENDING인 경우를 찾음) →
+        원래 job no-op(PENDING·재고 불변), ext job → EXPIRED + 재고 +q 1회
+  수정 전(Red): (b)만 실패 — 원래 job 제거 예외가 그대로 올라가 연장 응답 500. (a)(c)(d)는 4단계 구현으로 이미 통과
+  수정 후: AC25 4개 통과. (d) 재현 지점은 4회 실행에서 PX 3ms·4ms·4ms·3ms (모두 첫 몇 후보 안에서 재현)
+  동시성 테스트 1회: AC16~AC21 전부 0/20 실패, 분포 AC16 EXPIRED10/CONFIRMED10, AC17 CONFIRMED11/CANCELLED9,
+        AC18 EXPIRED10/CANCELLED10, AC19 EXPIRED11/CANCELLED9, AC20 EXPIRED(연장 400)12/PENDING(연장 200)8, AC21 PENDING20
+다음: 6단계(AC22~AC24, 컨트롤러 Authorization 로그 제거, logger redact) — 사용자 확인 후
+[2026-12-05] 동시성 수정 6단계 완료 (typecheck 통과, 전체 94/94 통과 = 기존 77 + 신규 17).
+  AC25(d) 확인: 기존엔 재현 실패 시 expect(hit).not.toBeNull()로 실패는 했지만 메시지가 "Received: null"뿐이었음.
+        → 재현 실패 시 "AC25(d) 전제 상태 재현 실패 … PX_CANDIDATES 조정 필요" + 후보별 시도 결과를 담은 Error를 던지도록 변경.
+        PX 후보를 임시로 [500]으로 바꿔 실패 메시지 출력 확인 후 원복함
+  AC22~AC24 (reservation.concurrency.test.ts, 수정 전 → 수정 후):
+    AC22 EXPIRED 예매에 DONE   : 실패(paymentKey 미저장 — Expected "pk_…", Received null) → 통과
+    AC22 CANCELLED 예매에 DONE : 실패(동일) → 통과
+    AC23 CONFIRMED에 DONE 재전송: 통과 → 통과 (회귀 방지)
+    AC24(a) webhook Authorization: 실패(비밀값이 로그 2줄에 노출 — 컨트롤러 "[WEBHOOK] 인증 헤더", pino-http 요청 로그) → 통과
+    AC24(b) 일반 API Bearer 토큰 : 실패(pino-http 요청 로그 headers에 노출) → 통과, "[Redacted]" 치환 확인
+    로그 검증 방식: pino 출력 스트림(pino.symbols.streamSym)의 write를 가로채 직렬화·redact가 끝난 실제 출력 줄을 검사
+  구현: payment.controller.ts Authorization 로그 삭제 / logger.ts redact ['req.headers.authorization', 'req.headers.cookie']
+        reservation.repository.ts recordLatePaymentKey(reservationId, paymentKey) — payment status는 그대로
+        reservation.service.ts handleDoneForNonPending — CONFIRMED는 멱등 무시, EXPIRED/CANCELLED는
+          logger.error({ reservationId, paymentKey, currentStatus }) + paymentKey 기록, 200 응답
+  동시성 테스트 1회: AC16~AC21 전부 0/20, AC25(d) PX 4ms에서 재현
+다음: 7단계(워커 console → logger) — 사용자 확인 후
+[2026-12-05] 동시성 수정 7~9단계 완료 (typecheck 통과, 전체 94/94 통과, 6 suites).
+  7단계: 워커 console 6곳 → pino logger (reservation.worker 1, queue.worker 3, concertStatus.worker 2).
+         grep -rn "console\." src/queues → 0건
+  8단계: 미사용 repository 함수 삭제 (src·tests·scripts·client/src 전체 grep 참조 0건 확인 후)
+         - decrementZoneRemainQuantity (잔량 차감이 transitionFromPending 트랜잭션 안으로 이동)
+         - updatePaymentStatus (만료 워커·취소의 결제 상태 갱신이 transitionFromPending으로 이동)
+         - updateReservationAndPaymentInTx (handleWebhook이 transitionFromPending으로 이동)
+         - updateReservationStatus의 extendedAt 파라미터 제거 (남은 호출 3곳은 createReservation 롤백, 모두 2인자)
+  9단계: npm run lint 실행 불가 — 백엔드에 ESLint 설정 파일이 없음(client/eslint.config.js만 존재, ESLint 10은
+         eslint.config.* 필수). main에서도 동일한 기존 문제라 이번 범위에서 손대지 않음
+[2026-12-05] ── 예매 상태 전이 동시성 수정 전체 요약 (브랜치 fix/reservation-concurrency) ──
+  문제: 웹훅 DONE/실패·만료 워커·사용자 취소·연장이 "조회 → status 확인 → 무조건 변경" 구조라 동시 도착 시 둘 다 통과
+        → 재고 2회 복구(초과 판매), 확정됐는데 재고 복구, 취소가 확정을 덮어씀, 만료된 예매가 연장으로 PENDING 부활
+  해결: transitionFromPending — PENDING 조건부 updateMany + count=1일 때만 결제 상태·잔량 차감을 같은 트랜잭션에서 처리,
+        전이에 성공한 쪽만 Redis 재고 복구/lock 해제/job 제거. 연장은 _ext job 등록 → claimExtension → lock 연장 순서,
+        원래 job 만료는 extendedAt IS NULL 조건으로 연장과 상호 배제. job 제거 best-effort.
+        종료된 예매의 DONE은 logger.error + paymentKey 기록. Authorization 로그 제거 + pino redact. 워커 logger 통일
+  테스트: tests/integration/reservation.concurrency.test.ts (17개) — AC16~AC21 20회 반복(10회 동시 + 10회 순서 뒤집기),
+        재고 불변식(Redis 재고 = DB 잔량 − PENDING 수량 합) 매 반복 검사, 보조 2개, AC22~AC25
+  결과: AC16~AC21 수정 전 각 20/20 실패 → 수정 후 각 0/20 실패, 양쪽 승리 경로 모두 실행 확인. 전체 77 → 94개 통과
+  남은 일: 범위 밖 발견(plan.md 0절 표 — deletePost, createReply, refresh, adminUpdateZone/updateZone 잔량 덮어쓰기,
+        admitNextUser, expireDisconnect), 백엔드 ESLint 설정 부재, README 갱신(문안 제안 상태)
+[2026-12-05] 리뷰 반영(plan.md 11절) 착수 — 재현 테스트 작성, 설계 승인 대기 (src 미변경).
+  재현 테스트(spyOn 없음, 선점 전 상태의 PENDING 행을 DB에 직접 생성 후 취소) 수정 전 결과:
+    R1  선점 전 예매 취소           : 실패 — Redis 재고 100 → 102 (받은 적 없는 재고 +q 복구 = 초과 판매)
+    R1b 다른 예매 lock 보호        : 실패 — 같은 사용자·구역 다른 PENDING 예매의 lock 삭제됨 (Received null)
+  설계상 발견: 리뷰 제안대로 "lock 값 == reservationId일 때만 재고 복구"만 두면, lock TTL(300초)이 만료 job보다 먼저
+        끝나 타이머 만료 시 재고가 영영 복구되지 않음 → 선점 기록 키(reservation:{id}:hold) 방식 제안
+  알려진 한계 / 기술 부채 (처리 안 함):
+    - 연장 중 lock 소실로 400을 받은 예매가 _ext job 실행 전까지 PENDING으로 남음 (재고 유지, 그 사이 결제 시 정상 확정)
+    - transitionFromPending 트랜잭션이 repository에 있어 CLAUDE.md "Service에서 트랜잭션 관리" 규칙과 다름
+[2026-12-05] 리뷰 반영(plan.md 11절) 구현 완료 (typecheck 통과, 전체 98/98 통과, 6 suites).
+  설계: 선점 기록 키 reservation:{id}:hold (값 = 선점 수량, TTL 24시간 안전장치)
+        - 선점 Lua: 재고 차감 + lock + hold를 한 스크립트에서 설정
+        - 재고 복구 Lua: hold를 지워서 있었을 때만 그 수량만큼 INCRBY (정확히 1회), lock은 값이 이 예매일 때만 삭제
+        - 확정 Lua(commitStock): hold 삭제 + 이 예매 lock만 삭제 (재고는 차감 유지)
+        - Payment를 예매 행과 함께 생성(중첩 create) → 결제 레코드 없는 PENDING 구간 제거
+        - completeReservation(선점 이후 단계 분리): -1/-2·예외 롤백을 transitionFromPending(CANCELLED)으로,
+          마지막에 상태 재확인 → CANCELLED/EXPIRED면 hold 기준 정산 후 409, CONFIRMED면 commitStock
+        - DONE 확정 후 commitStock 실패 → logger.warn({ reservationId })만 남기고 200
+        - 삭제: createPayment, deleteLock(→ commitStock)
+  hold TTL 판단: 정상 PENDING 최대 수명 10분의 약 144배. 워커가 하루 가까이 멈춰도 재고 복구 가능하고,
+        예상 못 한 경로로 남은 키(이미 error/warn 로그가 남는 경우)는 자동 정리됨 → 24시간으로 결정
+  재현·장애 주입 테스트 (수정 전 → 수정 후):
+    R1  선점 전 예매 취소              : 실패(Redis 재고 100 → 102, 초과 판매) → 통과
+    R1b 다른 예매 lock 보호            : 실패(다른 PENDING 예매 lock 삭제) → 통과
+    R2  취소 후 생성 나머지 단계 실행   : 실패(201 응답, CANCELLED 예매에 READY 결제, lock 잔존.
+                                        재고는 취소의 잘못된 +2와 선점 −2가 상쇄돼 우연히 100) → 통과(409, 재고·불변식 유지, lock 없음)
+    L1  확정 후 lock 정리만 실패        : 실패(500) → 통과(200, CONFIRMED·DONE 유지, warn에 reservationId)
+        L1 장애 주입 범위: 확정 Lua(본문 '-- commit-stock' 표식) eval 호출과, 수정 전 경로인 해당 lock 키 DEL만 실패시킴
+  R1 테스트 기준값 수정: 불변식 기준을 "선점 전 PENDING 행 생성 후"에서 "행 생성 전"으로 옮김
+        (선점 전 행 자체가 일시적 불일치라 기존 기준값이 그 상태를 정답으로 삼고 있었음. 더 엄격한 쪽으로 수정)
+  동시성 테스트 1회: AC16~AC21 전부 0/20, AC25(d) PX 3ms 재현, concurrency 파일 21/21
+  scripts/test-preemption.ts (재고 100 / 200명 동시, dev 서버 기동 후 3회):
+    Run 1 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 636.2ms
+    Run 2 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 542.2ms
+    Run 3 성공 100 / 실패 100(기타 0) / 최종 재고 0(정합) / 음수 진입 없음 / 이중 선점 없음 / 503.1ms
+    hold 키 306개 확인(스크립트 300 = 성공 수와 일치 + reservation.test.ts가 남긴 6개, TTL 약 86,390초)
+  README: 157~158 멱등성 설명 교체, 테스트 수 6 suites / 98 cases, 구조 설명에 concurrency 테스트 한 줄 추가
+  참고: reservation.test.ts(AC1~AC15 파일)의 afterAll은 hold 키를 지우지 않아 실행마다 수 개가 남음(24시간 후 자동 만료).
+        AC1~AC15 파일은 손대지 않기로 해서 그대로 둠
+다음: 사용자 확인 대기 (커밋은 사용자가 직접)
+[2026-12-05] reservation.test.ts afterAll에 hold 키(reservation:*:hold) 정리 추가 (기대값 변경 없음).
+  전체 98/98 통과(6 suites). Redis hold 키: 실행 전 306개 → 실행 후 0개
+  (실행 전 306 = test-preemption 스크립트 300 + 이전 테스트 잔여 6. 테스트 파일들은 원래 DB 예매를 전부 지우므로 함께 정리돼도 정합성 영향 없음)

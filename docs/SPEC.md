@@ -406,3 +406,16 @@ queue:error        에러 알림
 - "티켓팅" 메뉴 제거
 - "고객센터" → /support 연결
 - 최종 네비게이션: 공연 / 마이페이지 / 고객센터
+
+---
+
+## 12. 예매 상태 전이 동시성 보장
+
+- 예매 상태 전이(확정/만료/취소/연장)는 PENDING일 때만 조건부로 수행하며, 동시 요청 중 정확히 하나만 반영된다
+  - 결제 확정 시 예매 상태·결제 상태·DB 잔량 차감을 한 트랜잭션에서 처리한다
+  - 결제 시간 연장 권한(extendedAt 기록)과 원래 만료 job의 만료 처리는 서로를 배제한다. 연장된 예매는 연장 만료 job(`expiry_{id}_ext`)만 만료시킨다
+- 재고 복구는 전이에 성공한 쪽에서만 1회 수행한다 (취소는 상태 변경 후 재고 복구)
+- 불변식: Redis 재고 = DB remainQuantity − PENDING 예매 수량 합
+- 만료 job 제거는 best-effort로 처리한다 (실패해도 요청을 실패시키지 않음, 남은 job은 조건부 전이라 영향 없음)
+- 종료(EXPIRED/CANCELLED)된 예매에 도착한 결제 완료(DONE)는 이상 건으로 기록한다 (에러 로그 + Payment에 paymentKey만 저장, status 유지)
+- 검증: `tests/integration/reservation.concurrency.test.ts` AC16~AC25

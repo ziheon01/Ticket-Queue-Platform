@@ -110,6 +110,9 @@ afterAll(async () => {
   const queueKeys = await redis.keys(`queue:*`);
   if (keys.length > 0) await redis.del(...keys);
   if (queueKeys.length > 0) await redis.del(...queueKeys);
+  // 선점 기록(hold) 키 정리
+  const holdKeys = await redis.keys('reservation:*:hold');
+  if (holdKeys.length > 0) await redis.del(...holdKeys);
   await closeTestConnections();
 });
 
