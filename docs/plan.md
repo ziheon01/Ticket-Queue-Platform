@@ -121,7 +121,7 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
 - `src/utils/logger.ts` — `redact: ['req.headers.authorization', 'req.headers.cookie']` 추가 (U3)
 - `src/queues/workers/queue.worker.ts`, `src/queues/workers/concertStatus.worker.ts` — console을 logger로 교체 (항목 6)
 - `src/controllers/payment.controller.ts` — `:10` Authorization 로깅 제거 (항목 4)
-- `tests/integration/reservation.test.ts` — AC16~AC25 추가 (기존 AC1~AC15는 수정하지 않음)
+- `tests/integration/reservation.concurrency.test.ts` (신규) — AC16~AC25. 기존 `reservation.test.ts`의 afterEach가 공용 구역 재고를 10으로 리셋하고 예매를 전부 지워 반복 간 불변식 누적 검증과 맞지 않아 파일을 분리함 (AC1~AC15 파일은 수정하지 않음)
 
 ### 범위 밖
 

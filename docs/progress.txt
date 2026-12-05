@@ -389,4 +389,34 @@ Known Issues (추후 수정 필요):
        afterAll에서 `ioServer.close()`로 정리 (httpServer도 함께 닫힘)
   검증: npx jest 단독 실행 2회 반복 — 매번 5s~7s 내 exit code 0으로 자연 종료, "did not exit" 경고 재발 없음,
         5 suites/77 tests 전부 통과. 더 이상 프로세스 kill로 우회할 필요 없음.
-다음: 사용자 지시 대기
+다음: 사용자 지시 대기[2026-12-05] 예매 상태 전이 동시성 수정 — 1·2단계 완료 (src 로직 변경 없음, typecheck 통과).
+  1단계: reservation.worker.ts 만료 처리 로직을 export async function expireReservation(payload)로 분리 (동작 동일).
+         전체 77/77 통과.
+  2단계(TDD Red): tests/integration/reservation.concurrency.test.ts 신규 — AC16~AC21, 시나리오별 Promise.all ×20.
+         (기존 reservation.test.ts의 afterEach가 공용 구역 재고를 리셋해 불변식 누적 검증과 맞지 않아 파일 분리)
+         판정: 매 반복마다 최종 상태별 기대값(Payment 상태, Redis 재고 변화, DB 잔량 변화, lock) +
+               재고 불변식(Redis 재고 = DB remainQuantity − PENDING 수량 합)의 반복 전후 변화 여부
+         수정 전 결과 (q = 예매 수량 2매, 1차 = 단일 파일 실행 / 2차 = 전체 스위트 실행):
+           AC16 DONE webhook ∥ 만료: 1차 20/20 실패, 2차 20/20 실패
+             - "CONFIRMED인데 Redis 재고 +1q (기대 +0q)" 20회 (확정됐는데 만료 쪽이 재고 복구 → 초과 판매)
+             - "재고 불변식 깨짐" 20회
+             - (1차만) "CONFIRMED인데 Payment FAILED (기대 DONE)" 1회 (예매·결제 상태가 서로 다른 쪽 결과로 섞임)
+           AC17 DONE webhook ∥ 사용자 취소: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 DB 잔량 -1q (기대 +0q)" 20회 (확정 처리로 잔량 차감 후 취소가 상태를 덮어씀, 재고도 복구)
+             - "재고 불변식 깨짐" 20회
+           AC18 FAILED webhook ∥ 만료: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 Redis 재고 +2q (기대 +1q, 재고 복구 2회)" 20회
+             - "재고 불변식 깨짐" 20회
+           AC19 사용자 취소 ∥ 만료: 1차 20/20, 2차 20/20
+             - "CANCELLED인데 Redis 재고 +2q (기대 +1q, 재고 복구 2회)" 20회
+             - "재고 불변식 깨짐" 20회
+           AC20 연장 ∥ 만료: 1차 20/20, 2차 20/20
+             - "EXPIRED 예매가 PENDING으로 되살아남" 20회 (+ 같은 반복에서 Payment FAILED, Redis 재고 +1q, lock 없음)
+             - "재고 불변식 깨짐" 20회
+           AC21 연장 2건 동시: 1차 20/20, 2차 20/20
+             - "연장 2건 모두 200 (연장 2회 적용)" 1차 20회 / 2차 19회
+             - (2차만) "진 쪽 연장 응답 400 (기대 409)" 1회 — 이긴 쪽이 lock TTL을 300초로 늘린 뒤 진 쪽이 TTL 검사에서
+               400을 받은 경우. 수정 후에도 일어날 수 있는 순서라 AC21 기대값 확정 필요 (사용자 확인 대기)
+         U2(spyOn 지연 주입): 6개 시나리오 모두 Promise.all만으로 재현돼 추가하지 않음.
+         전체 스위트: 83개 중 신규 6개 실패(의도된 Red), 기존 77개 통과, 프로세스 정상 종료.
+다음: 3단계(repository 전이 함수) — AC20·AC21 설계 확인 후 진행

@@ -1,0 +1,498 @@
+/**
+ * 예매 상태 전이 동시성 테스트 (docs/plan.md AC16~AC21)
+ *
+ * - 시나리오마다 전용 구역을 새로 만들고 같은 시나리오를 REPEAT회 반복한다.
+ * - 한 번 반복할 때마다 실패 사유를 모으고, 마지막에 "실패 0회"를 단언한다.
+ *   (첫 실패에서 바로 멈추지 않도록 해서, 20회 중 몇 회가 어떤 이유로 실패했는지 남긴다)
+ * - 재고 불변식: Redis 재고 == DB remainQuantity − Σ(PENDING 예매 수량)
+ *   한 번 반복할 때 불변식 차이(gap)가 변했는지로 판정한다 (앞선 반복의 실패가 누적돼 보이지 않도록)
+ */
+import request from 'supertest';
+import app from '../../src/index';
+import { prisma } from '../../src/utils/prisma';
+import { redis } from '../../src/utils/redis';
+import { stockKey, lockKey } from '../../src/repositories/reservation.repository';
+import { admittedKey } from '../../src/repositories/queue.repository';
+import {
+  expireReservation,
+  expiryQueue,
+  type ReservationExpiryPayload,
+} from '../../src/queues/workers/reservation.worker';
+import { closeTestConnections } from '../testTeardown';
+
+jest.setTimeout(180_000);
+
+const USER_EMAIL = 'conc_user@test.com';
+const ADMIN_EMAIL = 'conc_admin@test.com';
+const PASSWORD = 'password123';
+
+const REPEAT = 20;
+const QTY = 2;
+const PRICE = 10_000;
+const ZONE_TOTAL = 100;
+
+let userToken: string;
+let userId: string;
+let adminToken: string;
+let concertId: string;
+
+// ──────────────────────────────────────────
+// Setup / Teardown
+// ──────────────────────────────────────────
+
+async function cleanDb(): Promise<void> {
+  await prisma.payment.deleteMany({});
+  await prisma.reservation.deleteMany({});
+  await prisma.concertZone.deleteMany({});
+  await prisma.concert.deleteMany({});
+  await prisma.refreshToken.deleteMany({});
+  await prisma.user.deleteMany({ where: { email: { in: [USER_EMAIL, ADMIN_EMAIL] } } });
+}
+
+beforeAll(async () => {
+  await cleanDb();
+
+  await request(app).post('/api/auth/register').send({
+    email: ADMIN_EMAIL,
+    password: PASSWORD,
+    nickname: 'concadmin',
+    role: 'ADMIN',
+  });
+  const adminLogin = await request(app)
+    .post('/api/auth/login')
+    .send({ email: ADMIN_EMAIL, password: PASSWORD });
+  adminToken = adminLogin.body.data.accessToken;
+
+  await request(app).post('/api/auth/register').send({
+    email: USER_EMAIL,
+    password: PASSWORD,
+    nickname: 'concuser',
+  });
+  const userLogin = await request(app)
+    .post('/api/auth/login')
+    .send({ email: USER_EMAIL, password: PASSWORD });
+  userToken = userLogin.body.data.accessToken;
+  userId = userLogin.body.data.user.id;
+
+  const concertRes = await request(app)
+    .post('/api/admin/concerts')
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({
+      title: '동시성 테스트 콘서트',
+      artist: '테스트 아티스트',
+      venue: '테스트 홀',
+      concertDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      saleStartAt: new Date(Date.now() - 60_000).toISOString(),
+    });
+  concertId = concertRes.body.data.id;
+  await prisma.concert.update({ where: { id: concertId }, data: { status: 'ON_SALE' } });
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+afterAll(async () => {
+  // 반복 테스트가 만든 delayed 만료 job 정리 (테스트 환경에서는 Worker가 돌지 않아 그대로 남는다)
+  await expiryQueue.drain(true);
+  await cleanDb();
+  const zoneKeys = await redis.keys('zone:*');
+  const queueKeys = await redis.keys('queue:*');
+  if (zoneKeys.length > 0) await redis.del(...zoneKeys);
+  if (queueKeys.length > 0) await redis.del(...queueKeys);
+  await closeTestConnections();
+});
+
+// ──────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────
+
+async function createZone(name: string): Promise<string> {
+  const res = await request(app)
+    .post(`/api/admin/concerts/${concertId}/zones`)
+    .set('Authorization', `Bearer ${adminToken}`)
+    .send({ name, price: PRICE, totalQuantity: ZONE_TOTAL });
+  if (res.status !== 201) throw new Error(`구역 생성 실패: ${res.status} ${JSON.stringify(res.body)}`);
+  return res.body.data.id as string;
+}
+
+/** 실제 API로 PENDING 예매를 만든다 (Redis 선점 + lock + Payment READY + 만료 job 등록) */
+async function createPending(zoneId: string): Promise<string> {
+  // 앞선 반복에서 PENDING으로 남은 예매의 lock 때문에 -2(이미 선점 중)가 나지 않도록 lock만 지운다.
+  // lock 삭제는 재고 수치를 바꾸지 않으므로 불변식에 영향 없음.
+  await redis.del(lockKey(zoneId, userId));
+  await redis.set(admittedKey(concertId, userId), '1', 'EX', 300);
+  const res = await request(app)
+    .post('/api/reservations')
+    .set('Authorization', `Bearer ${userToken}`)
+    .send({ concertZoneId: zoneId, quantity: QTY });
+  if (res.status !== 201) throw new Error(`예매 생성 실패: ${res.status} ${JSON.stringify(res.body)}`);
+  return res.body.data.reservationId as string;
+}
+
+function expiryPayload(reservationId: string, zoneId: string): ReservationExpiryPayload {
+  return { reservationId, concertZoneId: zoneId, userId, concertId, quantity: QTY };
+}
+
+function sendWebhook(reservationId: string, status: 'DONE' | 'FAILED', paymentKey: string) {
+  return request(app)
+    .post('/api/payments/webhook')
+    .send({
+      eventType: 'PAYMENT_STATUS_CHANGED',
+      data: { paymentKey, orderId: reservationId, orderName: '', status, totalAmount: PRICE * QTY },
+    });
+}
+
+function sendCancel(reservationId: string) {
+  return request(app)
+    .delete(`/api/reservations/${reservationId}`)
+    .set('Authorization', `Bearer ${userToken}`);
+}
+
+function sendExtend(reservationId: string) {
+  return request(app)
+    .post(`/api/reservations/${reservationId}/extend`)
+    .set('Authorization', `Bearer ${userToken}`);
+}
+
+interface State {
+  status: string;
+  extendedAt: Date | null;
+  paymentStatus: string;
+  remain: number;
+  stock: number;
+  lock: boolean;
+}
+
+async function readState(reservationId: string, zoneId: string): Promise<State> {
+  const [reservation, payment, zone, stockRaw, lockExists] = await Promise.all([
+    prisma.reservation.findUniqueOrThrow({ where: { id: reservationId } }),
+    prisma.payment.findUniqueOrThrow({ where: { reservationId } }),
+    prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } }),
+    redis.get(stockKey(zoneId)),
+    redis.exists(lockKey(zoneId, userId)),
+  ]);
+  return {
+    status: reservation.status,
+    extendedAt: reservation.extendedAt,
+    paymentStatus: payment.status,
+    remain: zone.remainQuantity,
+    stock: Number(stockRaw),
+    lock: lockExists === 1,
+  };
+}
+
+/** Redis 재고 − (DB remainQuantity − Σ PENDING 수량). 정상이면 0 */
+async function invariantGap(zoneId: string): Promise<number> {
+  const [zone, pending, stockRaw] = await Promise.all([
+    prisma.concertZone.findUniqueOrThrow({ where: { id: zoneId } }),
+    prisma.reservation.aggregate({
+      where: { concertZoneId: zoneId, status: 'PENDING' },
+      _sum: { quantity: true },
+    }),
+    redis.get(stockKey(zoneId)),
+  ]);
+  return Number(stockRaw) - (zone.remainQuantity - (pending._sum.quantity ?? 0));
+}
+
+/** 수량 변화량을 q(=QTY) 단위 문자열로 */
+function q(delta: number): string {
+  const n = delta / QTY;
+  return `${n >= 0 ? '+' : ''}${n}q`;
+}
+
+interface FinalExpectation {
+  payment: string;
+  dStock: number;
+  dRemain: number;
+  lock: boolean;
+}
+
+/** 최종 상태별 기대값과 비교해 실패 사유를 모은다 */
+function checkFinal(
+  before: State,
+  after: State,
+  expectations: Record<string, FinalExpectation>,
+  f: string[],
+): void {
+  const exp = expectations[after.status];
+  if (!exp) {
+    f.push(`예상 밖 최종 상태 ${after.status}`);
+    return;
+  }
+  const dStock = after.stock - before.stock;
+  const dRemain = after.remain - before.remain;
+  if (after.paymentStatus !== exp.payment) {
+    f.push(`${after.status}인데 Payment ${after.paymentStatus} (기대 ${exp.payment})`);
+  }
+  if (dStock !== exp.dStock) {
+    const note = dStock === 2 * QTY ? ', 재고 복구 2회' : '';
+    f.push(`${after.status}인데 Redis 재고 ${q(dStock)} (기대 ${q(exp.dStock)}${note})`);
+  }
+  if (dRemain !== exp.dRemain) {
+    f.push(`${after.status}인데 DB 잔량 ${q(dRemain)} (기대 ${q(exp.dRemain)})`);
+  }
+  if (after.lock !== exp.lock) {
+    f.push(`${after.status}인데 lock ${after.lock ? '남음' : '없음'}`);
+  }
+}
+
+function describeOutcome(r: PromiseSettledResult<{ status: number }>, label: string, f: string[]): number | null {
+  if (r.status === 'rejected') {
+    f.push(`${label} 예외: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+    return null;
+  }
+  return r.value.status;
+}
+
+function describeVoid(r: PromiseSettledResult<void>, label: string, f: string[]): void {
+  if (r.status === 'rejected') {
+    f.push(`${label} 예외: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+  }
+}
+
+interface ScenarioSummary {
+  시나리오: string;
+  반복: number;
+  실패: number;
+  사유: Record<string, number>;
+}
+
+async function runScenario(
+  name: string,
+  iterate: (i: number) => Promise<string[]>,
+): Promise<ScenarioSummary> {
+  const reasons: Record<string, number> = {};
+  let failed = 0;
+  for (let i = 0; i < REPEAT; i++) {
+    let labels: string[];
+    try {
+      labels = await iterate(i);
+    } catch (err) {
+      labels = [`반복 실행 예외: ${err instanceof Error ? err.message : String(err)}`];
+    }
+    const unique = [...new Set(labels)];
+    if (unique.length > 0) {
+      failed++;
+      for (const l of unique) reasons[l] = (reasons[l] ?? 0) + 1;
+    }
+  }
+  const summary: ScenarioSummary = { 시나리오: name, 반복: REPEAT, 실패: failed, 사유: reasons };
+  // 결과 기록용 (progress.txt 작성 시 참고)
+  console.log(`[CONCURRENCY] ${JSON.stringify(summary)}`);
+  return summary;
+}
+
+function expectNoFailures(s: ScenarioSummary): void {
+  expect({ 실패: s.실패, 사유: s.사유 }).toEqual({ 실패: 0, 사유: {} });
+}
+
+const CONFIRMED_EXP: FinalExpectation = { payment: 'DONE', dStock: 0, dRemain: -QTY, lock: false };
+const EXPIRED_EXP: FinalExpectation = { payment: 'FAILED', dStock: QTY, dRemain: 0, lock: false };
+
+// ──────────────────────────────────────────
+// 시나리오 본문 (Promise.all 버전과 지연 주입 버전이 공유)
+// ──────────────────────────────────────────
+
+async function iterDoneVsExpire(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  const before = await readState(id, zoneId);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [wh, ex] = await Promise.allSettled([
+    sendWebhook(id, 'DONE', `pk_${tag}_${i}`),
+    expireReservation(expiryPayload(id, zoneId)),
+  ]);
+  const whStatus = describeOutcome(wh, 'webhook', f);
+  if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
+  describeVoid(ex, '만료 처리', f);
+
+  const after = await readState(id, zoneId);
+  checkFinal(before, after, { CONFIRMED: CONFIRMED_EXP, EXPIRED: EXPIRED_EXP }, f);
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+async function iterDoneVsCancel(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  const before = await readState(id, zoneId);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [wh, cc] = await Promise.allSettled([sendWebhook(id, 'DONE', `pk_${tag}_${i}`), sendCancel(id)]);
+  const whStatus = describeOutcome(wh, 'webhook', f);
+  if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
+  const cancelStatus = describeOutcome(cc, '취소 요청', f);
+
+  const after = await readState(id, zoneId);
+  checkFinal(
+    before,
+    after,
+    {
+      CONFIRMED: CONFIRMED_EXP,
+      CANCELLED: { payment: 'CANCELLED', dStock: QTY, dRemain: 0, lock: false },
+    },
+    f,
+  );
+  if (after.status === 'CONFIRMED' && cancelStatus !== null && cancelStatus !== 400) {
+    f.push(`CONFIRMED인데 취소 응답 ${cancelStatus} (기대 400)`);
+  }
+  if (after.status === 'CANCELLED' && cancelStatus !== null && cancelStatus !== 200) {
+    f.push(`CANCELLED인데 취소 응답 ${cancelStatus} (기대 200)`);
+  }
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+async function iterFailedVsExpire(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  const before = await readState(id, zoneId);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [wh, ex] = await Promise.allSettled([
+    sendWebhook(id, 'FAILED', `pk_${tag}_${i}`),
+    expireReservation(expiryPayload(id, zoneId)),
+  ]);
+  const whStatus = describeOutcome(wh, 'webhook', f);
+  if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
+  describeVoid(ex, '만료 처리', f);
+
+  const after = await readState(id, zoneId);
+  checkFinal(
+    before,
+    after,
+    {
+      CANCELLED: { payment: 'FAILED', dStock: QTY, dRemain: 0, lock: false },
+      EXPIRED: EXPIRED_EXP,
+    },
+    f,
+  );
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+async function iterCancelVsExpire(zoneId: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  const before = await readState(id, zoneId);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [cc, ex] = await Promise.allSettled([sendCancel(id), expireReservation(expiryPayload(id, zoneId))]);
+  const cancelStatus = describeOutcome(cc, '취소 요청', f);
+  describeVoid(ex, '만료 처리', f);
+
+  const after = await readState(id, zoneId);
+  checkFinal(
+    before,
+    after,
+    {
+      CANCELLED: { payment: 'CANCELLED', dStock: QTY, dRemain: 0, lock: false },
+      EXPIRED: EXPIRED_EXP,
+    },
+    f,
+  );
+  if (after.status === 'CANCELLED' && cancelStatus !== null && cancelStatus !== 200) {
+    f.push(`CANCELLED인데 취소 응답 ${cancelStatus} (기대 200)`);
+  }
+  if (after.status === 'EXPIRED' && cancelStatus !== null && cancelStatus !== 400) {
+    f.push(`EXPIRED인데 취소 응답 ${cancelStatus} (기대 400)`);
+  }
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+async function iterExtendVsExpire(zoneId: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  await redis.expire(lockKey(zoneId, userId), 55); // 연장 가능 구간(≤ 60초)으로 맞춤
+  const before = await readState(id, zoneId);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [ext, ex] = await Promise.allSettled([sendExtend(id), expireReservation(expiryPayload(id, zoneId))]);
+  const extStatus = describeOutcome(ext, '연장 요청', f);
+  describeVoid(ex, '만료 처리', f);
+
+  const after = await readState(id, zoneId);
+  // 만료가 반영됐는데(Payment FAILED / 재고 복구) 상태가 PENDING이면 "되살아남"
+  if (after.status === 'PENDING' && (after.paymentStatus === 'FAILED' || after.stock !== before.stock)) {
+    f.push('EXPIRED 예매가 PENDING으로 되살아남');
+  }
+  checkFinal(
+    before,
+    after,
+    {
+      PENDING: { payment: 'READY', dStock: 0, dRemain: 0, lock: true },
+      EXPIRED: EXPIRED_EXP,
+    },
+    f,
+  );
+  if (extStatus === 200 && after.status !== 'PENDING') {
+    f.push(`연장 응답 200인데 최종 상태 ${after.status}`);
+  }
+  if (extStatus === 200 && !after.extendedAt) f.push('연장 응답 200인데 extendedAt 없음');
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
+  const f: string[] = [];
+  const id = await createPending(zoneId);
+  await redis.expire(lockKey(zoneId, userId), 55);
+  const gapBefore = await invariantGap(zoneId);
+
+  const [a, b] = await Promise.allSettled([sendExtend(id), sendExtend(id)]);
+  const sa = describeOutcome(a, '연장 요청 A', f);
+  const sb = describeOutcome(b, '연장 요청 B', f);
+  const codes = [sa, sb];
+  const okCount = codes.filter((c) => c === 200).length;
+  if (okCount === 2) f.push('연장 2건 모두 200 (연장 2회 적용)');
+  if (okCount === 0) f.push(`연장 2건 모두 실패 (${codes.join(', ')})`);
+  if (okCount === 1) {
+    const other = codes.find((c) => c !== 200);
+    if (other !== 409) f.push(`진 쪽 연장 응답 ${other} (기대 409)`);
+  }
+
+  const after = await readState(id, zoneId);
+  if (after.status !== 'PENDING') f.push(`최종 상태 ${after.status} (기대 PENDING)`);
+  if (!after.extendedAt) f.push('extendedAt 없음');
+  if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
+  return f;
+}
+
+// ──────────────────────────────────────────
+// AC16~AC21: Promise.all 동시 실행 ×20
+// ──────────────────────────────────────────
+
+describe('예매 상태 전이 동시성 (Promise.all ×20)', () => {
+  it('AC16: DONE webhook ∥ 만료 처리 → 정확히 한쪽만 반영', async () => {
+    const zoneId = await createZone('AC16');
+    expectNoFailures(await runScenario('AC16', (i) => iterDoneVsExpire(zoneId, i, 'ac16')));
+  });
+
+  it('AC17: DONE webhook ∥ 사용자 취소 → 정확히 한쪽만 반영', async () => {
+    const zoneId = await createZone('AC17');
+    expectNoFailures(await runScenario('AC17', (i) => iterDoneVsCancel(zoneId, i, 'ac17')));
+  });
+
+  it('AC18: FAILED webhook ∥ 만료 처리 → 재고 복구 정확히 1회', async () => {
+    const zoneId = await createZone('AC18');
+    expectNoFailures(await runScenario('AC18', (i) => iterFailedVsExpire(zoneId, i, 'ac18')));
+  });
+
+  it('AC19: 사용자 취소 ∥ 만료 처리 → 정확히 한쪽만 반영', async () => {
+    const zoneId = await createZone('AC19');
+    expectNoFailures(await runScenario('AC19', () => iterCancelVsExpire(zoneId)));
+  });
+
+  it('AC20: 연장 ∥ 만료 처리 → EXPIRED 예매가 PENDING으로 되살아나지 않음', async () => {
+    const zoneId = await createZone('AC20');
+    expectNoFailures(await runScenario('AC20', () => iterExtendVsExpire(zoneId)));
+  });
+
+  it('AC21: 같은 예매 연장 2건 동시 → 정확히 1건만 200', async () => {
+    const zoneId = await createZone('AC21');
+    expectNoFailures(await runScenario('AC21', () => iterExtendVsExtend(zoneId)));
+  });
+});
