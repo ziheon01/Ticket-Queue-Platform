@@ -459,3 +459,22 @@ Known Issues (추후 수정 필요):
         extendReservation은 _ext job add → claimExtension → extendLock(실패 400) → 원래 job 제거 순서
         (_ext job ID 도입은 plan상 5단계였으나 extend 전환에 필요해 4단계에서 함께 적용. best-effort 제거와 AC25는 5단계)
 다음: 5단계(job 제거 best-effort + AC25) — 순서 뒤집기 보강 여부 확인 후
+[2026-12-05] 동시성 테스트 보강 — 양쪽 승리 경로 모두 검증 (테스트 코드만 변경, typecheck 통과, 전체 85/85 통과).
+  방식: AC16~AC20 각 20회 = 앞 10회 동시 출발(지연 0) + 뒤 10회 "원래 이기던 쪽"의 호출 시작만 지연
+        (src 변경·spyOn 없음. 테스트에서 setTimeout 후 호출 시작)
+        지연값(뒤 10회, 반복 순서대로): 2, 4, 6, 8, 10, 15, 20, 30, 40, 50 ms
+        늦춘 쪽: AC16·AC18·AC19·AC20은 만료 처리, AC17은 DONE webhook
+        단언 추가: 시나리오별 양쪽 최종 상태가 각각 1회 이상 (AC20은 "PENDING(연장 200)"과 "EXPIRED(연장 400)")
+        매 반복 상태 단언·재고 불변식 검사는 그대로 유지
+  결과 (3회 연속 실행, 모두 실패 0/20):
+    AC16 DONE ∥ 만료   : EXPIRED 10 / CONFIRMED 10 (3회 동일). 뒤집기 2ms부터 CONFIRMED
+    AC17 DONE ∥ 취소   : CONFIRMED 11 / CANCELLED 9 (3회 동일). 2ms는 CONFIRMED, 4ms부터 CANCELLED
+    AC18 FAILED ∥ 만료 : EXPIRED 10 / CANCELLED 10 (3회 동일). 2ms부터 CANCELLED
+    AC19 취소 ∥ 만료   : EXPIRED 11 / CANCELLED 9 (3회 동일). 2ms는 EXPIRED, 4ms부터 CANCELLED
+    AC20 연장 ∥ 만료   : EXPIRED(연장 400) 11·12·11 / PENDING(연장 200) 9·8·9
+                         → "연장 200 → PENDING 유지" 경로가 매 실행 8~9회 실제로 발생 (보완 2-2 상호 배제 확인)
+                         4ms만 실행마다 결과가 갈림(경계값). 2ms 이하 항상 EXPIRED, 6ms 이상 항상 PENDING
+    AC21 연장 2건      : PENDING 20 (변경 없음)
+  flaky 판단: 통과/실패는 3회 모두 동일. 분포가 바뀐 곳은 AC20 4ms 한 칸뿐이며, 두 결과 모두 단언을 만족하는 정상 결과
+        (승패가 갈리는 경계가 2~6ms 사이라는 뜻). 양쪽 결과 단언은 경계 바깥 값(0ms·50ms)으로도 충족되므로 지연값 여유 충분
+다음: 5단계(job 제거 best-effort + AC25)

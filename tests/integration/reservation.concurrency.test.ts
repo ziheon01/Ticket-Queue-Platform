@@ -32,6 +32,13 @@ const QTY = 2;
 const PRICE = 10_000;
 const ZONE_TOTAL = 100;
 
+/**
+ * 순서 뒤집기: 앞 절반은 동시에 출발, 뒤 절반은 "원래 먼저 이기던 쪽"의 호출 시작만 늦춘다.
+ * (src 코드나 구현 내부는 건드리지 않고, 테스트에서 호출을 시작하는 시점만 지연)
+ * 뒤 절반 i번째 반복의 지연값 = FLIP_DELAYS_MS[i - REPEAT/2]
+ */
+const FLIP_DELAYS_MS = [2, 4, 6, 8, 10, 15, 20, 30, 40, 50];
+
 let userToken: string;
 let userId: string;
 let adminToken: string;
@@ -107,6 +114,17 @@ afterAll(async () => {
 // ──────────────────────────────────────────
 // Helpers
 // ──────────────────────────────────────────
+
+function delayFor(i: number): number {
+  const half = REPEAT / 2;
+  return i < half ? 0 : FLIP_DELAYS_MS[i - half];
+}
+
+/** ms 뒤에 호출을 시작한다 (supertest 요청은 then 시점에 전송되므로 fn 안에서 만들어야 함) */
+function later<T>(ms: number, fn: () => PromiseLike<T>): Promise<T> {
+  if (ms === 0) return Promise.resolve().then(fn);
+  return new Promise<void>((r) => setTimeout(r, ms)).then(fn);
+}
 
 async function createZone(name: string): Promise<string> {
   const res = await request(app)
@@ -259,6 +277,7 @@ interface ScenarioSummary {
   실패: number;
   사유: Record<string, number>;
   최종상태: Record<string, number>;
+  지연별: Record<string, string[]>;
 }
 
 /** 반복마다 최종 예매 상태를 기록 (어느 쪽이 이겼는지 분포 확인용) */
@@ -270,6 +289,7 @@ async function runScenario(
 ): Promise<ScenarioSummary> {
   const reasons: Record<string, number> = {};
   const finals: Record<string, number> = {};
+  const byDelay: Record<string, string[]> = {};
   let failed = 0;
   for (let i = 0; i < REPEAT; i++) {
     lastFinalStatus = '(확인 전 예외)';
@@ -280,6 +300,8 @@ async function runScenario(
       labels = [`반복 실행 예외: ${err instanceof Error ? err.message : String(err)}`];
     }
     finals[lastFinalStatus] = (finals[lastFinalStatus] ?? 0) + 1;
+    const dKey = `${delayFor(i)}ms`;
+    (byDelay[dKey] ??= []).push(lastFinalStatus);
     const unique = [...new Set(labels)];
     if (unique.length > 0) {
       failed++;
@@ -292,6 +314,7 @@ async function runScenario(
     실패: failed,
     사유: reasons,
     최종상태: finals,
+    지연별: byDelay,
   };
   // 결과 기록용 (progress.txt 작성 시 참고)
   console.log(`[CONCURRENCY] ${JSON.stringify(summary)}`);
@@ -302,6 +325,11 @@ function expectNoFailures(s: ScenarioSummary): void {
   expect({ 실패: s.실패, 사유: s.사유 }).toEqual({ 실패: 0, 사유: {} });
 }
 
+/** 양쪽 승리 경로가 각각 1회 이상 실제로 실행됐는지 */
+function expectBothOutcomes(s: ScenarioSummary, a: string, b: string): void {
+  expect({ [a]: (s.최종상태[a] ?? 0) >= 1, [b]: (s.최종상태[b] ?? 0) >= 1 }).toEqual({ [a]: true, [b]: true });
+}
+
 const CONFIRMED_EXP: FinalExpectation = { payment: 'DONE', dStock: 0, dRemain: -QTY, lock: false };
 const EXPIRED_EXP: FinalExpectation = { payment: 'FAILED', dStock: QTY, dRemain: 0, lock: false };
 
@@ -310,6 +338,7 @@ const EXPIRED_EXP: FinalExpectation = { payment: 'FAILED', dStock: QTY, dRemain:
 // ──────────────────────────────────────────
 
 async function iterDoneVsExpire(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const d = delayFor(i); // 뒤집기: 만료 쪽을 늦춤
   const f: string[] = [];
   const id = await createPending(zoneId);
   const before = await readState(id, zoneId);
@@ -317,7 +346,7 @@ async function iterDoneVsExpire(zoneId: string, i: number, tag: string): Promise
 
   const [wh, ex] = await Promise.allSettled([
     sendWebhook(id, 'DONE', `pk_${tag}_${i}`),
-    expireReservation(expiryPayload(id, zoneId)),
+    later(d, () => expireReservation(expiryPayload(id, zoneId))),
   ]);
   const whStatus = describeOutcome(wh, 'webhook', f);
   if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
@@ -330,12 +359,16 @@ async function iterDoneVsExpire(zoneId: string, i: number, tag: string): Promise
 }
 
 async function iterDoneVsCancel(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const d = delayFor(i); // 뒤집기: webhook 쪽을 늦춤
   const f: string[] = [];
   const id = await createPending(zoneId);
   const before = await readState(id, zoneId);
   const gapBefore = await invariantGap(zoneId);
 
-  const [wh, cc] = await Promise.allSettled([sendWebhook(id, 'DONE', `pk_${tag}_${i}`), sendCancel(id)]);
+  const [wh, cc] = await Promise.allSettled([
+    later(d, () => sendWebhook(id, 'DONE', `pk_${tag}_${i}`)),
+    sendCancel(id),
+  ]);
   const whStatus = describeOutcome(wh, 'webhook', f);
   if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
   const cancelStatus = describeOutcome(cc, '취소 요청', f);
@@ -361,6 +394,7 @@ async function iterDoneVsCancel(zoneId: string, i: number, tag: string): Promise
 }
 
 async function iterFailedVsExpire(zoneId: string, i: number, tag: string): Promise<string[]> {
+  const d = delayFor(i); // 뒤집기: 만료 쪽을 늦춤
   const f: string[] = [];
   const id = await createPending(zoneId);
   const before = await readState(id, zoneId);
@@ -368,7 +402,7 @@ async function iterFailedVsExpire(zoneId: string, i: number, tag: string): Promi
 
   const [wh, ex] = await Promise.allSettled([
     sendWebhook(id, 'FAILED', `pk_${tag}_${i}`),
-    expireReservation(expiryPayload(id, zoneId)),
+    later(d, () => expireReservation(expiryPayload(id, zoneId))),
   ]);
   const whStatus = describeOutcome(wh, 'webhook', f);
   if (whStatus !== null && whStatus !== 200) f.push(`webhook 응답 ${whStatus} (기대 200)`);
@@ -388,13 +422,17 @@ async function iterFailedVsExpire(zoneId: string, i: number, tag: string): Promi
   return f;
 }
 
-async function iterCancelVsExpire(zoneId: string): Promise<string[]> {
+async function iterCancelVsExpire(zoneId: string, i: number): Promise<string[]> {
+  const d = delayFor(i); // 뒤집기: 만료 쪽을 늦춤
   const f: string[] = [];
   const id = await createPending(zoneId);
   const before = await readState(id, zoneId);
   const gapBefore = await invariantGap(zoneId);
 
-  const [cc, ex] = await Promise.allSettled([sendCancel(id), expireReservation(expiryPayload(id, zoneId))]);
+  const [cc, ex] = await Promise.allSettled([
+    sendCancel(id),
+    later(d, () => expireReservation(expiryPayload(id, zoneId))),
+  ]);
   const cancelStatus = describeOutcome(cc, '취소 요청', f);
   describeVoid(ex, '만료 처리', f);
 
@@ -418,14 +456,18 @@ async function iterCancelVsExpire(zoneId: string): Promise<string[]> {
   return f;
 }
 
-async function iterExtendVsExpire(zoneId: string): Promise<string[]> {
+async function iterExtendVsExpire(zoneId: string, i: number): Promise<string[]> {
+  const d = delayFor(i); // 뒤집기: 만료 쪽을 늦춤
   const f: string[] = [];
   const id = await createPending(zoneId);
   await redis.expire(lockKey(zoneId, userId), 55); // 연장 가능 구간(≤ 60초)으로 맞춤
   const before = await readState(id, zoneId);
   const gapBefore = await invariantGap(zoneId);
 
-  const [ext, ex] = await Promise.allSettled([sendExtend(id), expireReservation(expiryPayload(id, zoneId))]);
+  const [ext, ex] = await Promise.allSettled([
+    sendExtend(id),
+    later(d, () => expireReservation(expiryPayload(id, zoneId))),
+  ]);
   const extStatus = describeOutcome(ext, '연장 요청', f);
   describeVoid(ex, '만료 처리', f);
 
@@ -447,6 +489,7 @@ async function iterExtendVsExpire(zoneId: string): Promise<string[]> {
     f.push(`연장 응답 200인데 최종 상태 ${after.status}`);
   }
   if (extStatus === 200 && !after.extendedAt) f.push('연장 응답 200인데 extendedAt 없음');
+  lastFinalStatus = `${after.status}(연장 ${extStatus ?? '예외'})`;
   if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
   return f;
 }
@@ -528,30 +571,41 @@ describe('결제 레코드가 없는 PENDING 예매의 상태 전이', () => {
 // AC16~AC21: Promise.all 동시 실행 ×20
 // ──────────────────────────────────────────
 
-describe('예매 상태 전이 동시성 (Promise.all ×20)', () => {
+describe('예매 상태 전이 동시성 (×20: 10회 동시 출발 + 10회 순서 뒤집기)', () => {
   it('AC16: DONE webhook ∥ 만료 처리 → 정확히 한쪽만 반영', async () => {
     const zoneId = await createZone('AC16');
-    expectNoFailures(await runScenario('AC16', (i) => iterDoneVsExpire(zoneId, i, 'ac16')));
+    const s = await runScenario('AC16', (i) => iterDoneVsExpire(zoneId, i, 'ac16'));
+    expectNoFailures(s);
+    expectBothOutcomes(s, 'CONFIRMED', 'EXPIRED');
   });
 
   it('AC17: DONE webhook ∥ 사용자 취소 → 정확히 한쪽만 반영', async () => {
     const zoneId = await createZone('AC17');
-    expectNoFailures(await runScenario('AC17', (i) => iterDoneVsCancel(zoneId, i, 'ac17')));
+    const s = await runScenario('AC17', (i) => iterDoneVsCancel(zoneId, i, 'ac17'));
+    expectNoFailures(s);
+    expectBothOutcomes(s, 'CONFIRMED', 'CANCELLED');
   });
 
   it('AC18: FAILED webhook ∥ 만료 처리 → 재고 복구 정확히 1회', async () => {
     const zoneId = await createZone('AC18');
-    expectNoFailures(await runScenario('AC18', (i) => iterFailedVsExpire(zoneId, i, 'ac18')));
+    const s = await runScenario('AC18', (i) => iterFailedVsExpire(zoneId, i, 'ac18'));
+    expectNoFailures(s);
+    expectBothOutcomes(s, 'CANCELLED', 'EXPIRED');
   });
 
   it('AC19: 사용자 취소 ∥ 만료 처리 → 정확히 한쪽만 반영', async () => {
     const zoneId = await createZone('AC19');
-    expectNoFailures(await runScenario('AC19', () => iterCancelVsExpire(zoneId)));
+    const s = await runScenario('AC19', (i) => iterCancelVsExpire(zoneId, i));
+    expectNoFailures(s);
+    expectBothOutcomes(s, 'CANCELLED', 'EXPIRED');
   });
 
   it('AC20: 연장 ∥ 만료 처리 → EXPIRED 예매가 PENDING으로 되살아나지 않음', async () => {
     const zoneId = await createZone('AC20');
-    expectNoFailures(await runScenario('AC20', () => iterExtendVsExpire(zoneId)));
+    const s = await runScenario('AC20', (i) => iterExtendVsExpire(zoneId, i));
+    expectNoFailures(s);
+    // 핵심 경로: 연장이 먼저 권한을 확보 → 200 + PENDING 유지 (원래 job 만료는 no-op)
+    expectBothOutcomes(s, 'PENDING(연장 200)', 'EXPIRED(연장 400)');
   });
 
   it('AC21: 같은 예매 연장 2건 동시 → 정확히 1건만 200', async () => {
