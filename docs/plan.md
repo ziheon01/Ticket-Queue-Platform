@@ -65,6 +65,14 @@ BullMQ `job.remove()`는 job이 active 상태(만료 워커가 지금 처리 중
 - 원래 job 제거가 실패해 원래 job이 예정대로 실행되는 경우: `expireReservation`은 `jobKind === 'original'`이고 `extendedAt != null`이며 **ext job이 큐에 실제로 있을 때만** skip한다. ext job이 없으면(ext add 실패 등) 원래 job이 만료를 처리하므로 PENDING 예매가 영영 남는 일은 없다
 - 확정·취소·실패 webhook, 사용자 취소, 만료 승리 시 `expiry_{id}`와 `expiry_{id}_ext`를 **둘 다** best-effort로 제거한다 (`removeReservationExpiryJobs(id)`)
 
+**보완 2-2 — 연장 ∥ 원래 job 만료를 DB 행에서 상호 배제한다 (2단계 후 승인, 2-1의 "ext job 존재 확인"을 대체).**
+- 원래 job(`jobKind` 없음 또는 `'original'`)의 만료 전이 조건은 `status = PENDING AND extendedAt IS NULL`, `_ext` job은 `status = PENDING`
+  → 연장 권한 확보(`extendedAt` 기록)와 원래 job 만료가 같은 행의 조건부 UPDATE라 둘 중 하나만 성공한다
+- 연장 순서: **`_ext` job 등록 → 권한 확보(claimExtension) → lock 연장 → 원래 job 제거(best-effort)**
+  - 권한 확보에 실패해도 `_ext` job은 지우지 않는다 (동시 연장에서 진 쪽이 이긴 쪽의 같은 jobId job을 지우는 것 방지. 남은 job은 실행돼도 조건부 전이라 no-op이거나 어차피 만료될 예매를 만료시킴)
+  - 권한은 확보했지만 lock이 이미 없으면(EXPIRE = 0) 400을 응답한다. 이 예매는 원래 job으로는 만료되지 않고 `_ext` job이 만료시킨다 (AC25-d)
+- 이에 따라 `expireReservation`에서 "ext job이 큐에 있는지 조회"하는 로직은 두지 않는다
+
 **보완 3 — 부수효과에는 payload가 아니라 DB 값을 쓴다.**
 전이 함수가 전이된 예매(`concertZoneId`, `userId`, `quantity`, `concertZone.concertId`)를 반환하게 하고, `releaseStock` 등은 그 값을 쓴다. 만료 job payload는 생성 시점의 스냅샷이라 진실의 원천이 아니다.
 
@@ -81,7 +89,7 @@ DB 전이 커밋 후 `releaseStock`이 실패하거나 프로세스가 죽으면
 // reservation.repository.ts
 type TransitionTarget =
   | { to: 'CONFIRMED'; paymentKey: string; paidAt: Date }   // Payment DONE + remainQuantity 차감
-  | { to: 'EXPIRED' }                                        // Payment FAILED
+  | { to: 'EXPIRED'; requireNotExtended: boolean }           // Payment FAILED. 원래 job은 true (보완 2-2)
   | { to: 'CANCELLED'; paymentStatus: 'CANCELLED' | 'FAILED' };
 
 /** PENDING일 때만 전이. 성공 시 전이된 예매 반환, 이미 다른 상태면 null */
@@ -104,9 +112,9 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
 |--------|-------------|------------------|
 | webhook DONE | deleteLock → job 2개 제거(best-effort) | 현재 상태 조회: CONFIRMED → 무시 / EXPIRED·CANCELLED → `logger.error` + Payment에 paymentKey만 저장, status 유지 (U1=A) |
 | webhook CANCELLED/FAILED/EXPIRED | releaseStock → job 2개 제거 | 무시 |
-| `expireReservation(payload)` (워커에서 분리, export) | (original job skip 조건 먼저 확인, 보완 2-1) releaseStock → job 2개 제거 → admitNextUser → `queue:expired` emit | 무시 |
+| `expireReservation(payload)` (워커에서 분리, export) | (전이 조건: 원래 job은 `extendedAt IS NULL` 추가, 보완 2-2) releaseStock → job 2개 제거 → admitNextUser → `queue:expired` emit | 무시 |
 | cancelReservation | (소유권 404/403 확인 후) 전이 → **그 다음** releaseStock → job 2개 제거 | 400 "결제 대기 중인 예매만 취소할 수 있습니다" (기존 응답 유지) |
-| extendReservation | claimExtension → extendLock → ext job add → 원래 job 제거(best-effort) | PENDING 아님 400 / 이미 연장 409 (기존 응답 유지) |
+| extendReservation | `_ext` job add → claimExtension → extendLock(0이면 400) → 원래 job 제거(best-effort) | PENDING 아님 400 / 이미 연장 409 (기존 응답 유지). `_ext` job은 지우지 않음 |
 
 ---
 
@@ -145,11 +153,11 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
 | AC18 | FAILED webhook ∥ `expireReservation` ×20 | 최종 상태가 CANCELLED 또는 EXPIRED 중 하나. **Redis 재고 복구가 정확히 1회** (두 번 복구 없음). 재고 불변식 성립 |
 | AC19 | 사용자 취소 ∥ `expireReservation` ×20 | 정확히 한쪽만 반영됨. 재고 복구 정확히 1회. 재고 불변식 성립 |
 | AC20 | 연장 ∥ `expireReservation` ×20 (lock TTL ≤ 60 상태로 준비) | 최종 상태가 EXPIRED이면 이후 **PENDING으로 되살아나지 않음**. 연장 응답이 200이면 상태 PENDING·extendedAt 설정. 재고 불변식 성립 |
-| AC21 | 동일 예매 연장 2건 동시 ×20 | 정확히 1건만 200, 나머지 409 |
+| AC21 | 동일 예매 연장 2건 동시 ×20 | 정확히 1건만 200, 나머지는 409 또는 400 (2단계 후 결정: 이긴 쪽이 TTL을 300초로 늘린 뒤 진 쪽이 TTL 검사에서 400을 받는 순서가 정상적으로 생김). **연장이 한 번만 적용됐는지 직접 확인**: extendedAt 1회만 기록(연장 직후 값과 최종 값이 같음), lock TTL ≤ 300초, `expiry_{id}_ext` job이 정확히 1개 |
 | AC22 | EXPIRED(또는 CANCELLED) 예매에 DONE webhook | 200, Reservation 상태는 EXPIRED 그대로, **Payment status는 FAILED 그대로이고 paymentKey만 저장됨**, remainQuantity·Redis 재고 변화 없음, `logger.error`가 reservationId·paymentKey와 함께 1회 호출됨 (spy) |
 | AC23 | CONFIRMED 예매에 DONE webhook 재전송 | 200, 아무 변화 없음, `logger.error` 호출 없음 (정상 멱등 회귀 방지) |
 | AC24 | Authorization 헤더 로그 미기록 | (a) webhook 요청: 컨트롤러 로그 호출 인자 어디에도 헤더 값이 없음 (logger spy). (b) 일반 인증 API 요청(예: `GET /api/reservations`): pino 출력 스트림을 캡처해 Bearer 토큰 문자열이 없고 `[Redacted]`로 치환됐는지 확인 |
-| AC25 | 연장 후 만료 job 존재 | (a) 연장 200 후 `expiry_{id}_ext` job이 delayed 상태로 큐에 있음. (b) 원래 job 제거 실패를 주입(spy)해도 ext job은 존재하고, 원래 job payload로 `expireReservation`을 호출하면 no-op (PENDING 유지, 재고 변화 없음). (c) ext job payload로 `expireReservation`을 호출하면 EXPIRED + 재고 복구 1회 |
+| AC25 | 연장 후 만료 job 존재 | (a) 연장 200 후 `expiry_{id}_ext` job이 delayed 상태로 큐에 있음. (b) 원래 job 제거 실패를 주입(spy)해도 ext job은 존재하고, 원래 job payload로 `expireReservation`을 호출하면 no-op (PENDING 유지, 재고 변화 없음). (c) ext job payload로 `expireReservation`을 호출하면 EXPIRED + 재고 복구 1회. (d) 연장 권한은 확보했지만 lock이 이미 없어 연장이 400을 받은 경우: 원래 job payload로 `expireReservation` → no-op(PENDING 유지, 재고 변화 없음), 이어서 `_ext` job payload로 `expireReservation` → EXPIRED + 재고 복구 정확히 1회 |
 
 추가 완료 기준:
 - 기존 77개 테스트 전부 통과 (`npm test`), 기존 AC1~AC15 기대값은 바꾸지 않음. 신규 AC16~AC25 전부 통과
@@ -182,7 +190,7 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
   - C: 로그만 남김
 - **U2. 경합 재현 확률**: Promise.all 20회 반복이 실제 interleaving을 보장하지는 않는다. 현재 코드에서 AC16~AC21이 실패하지 않으면(Red 단계를 재현하지 못하면) `jest.spyOn`으로 조회 직후 지연을 주입하는 결정적 테스트를 추가할지 그 시점에 보고하고 결정한다
 - **U3. pino-http 헤더 로깅**: 항목 4를 컨트롤러 `:10` 삭제만으로 처리할지, `logger.ts`에 `redact: ['req.headers.authorization', 'req.headers.cookie']`를 추가해 전체 요청 로그까지 막을지. 권장은 **둘 다**(redact 한 줄 추가). 다만 원래 목록에 없던 범위라 승인을 받아야 함
-- **U4. 연장 ∥ 만료 시 응답**: 연장이 extendedAt을 선점한 직후 만료가 이기면 `EXPIRE`가 0을 반환한다. 이때 400("선점이 이미 만료되었습니다")으로 응답할 계획. extendedAt은 남지만 EXPIRED 예매라 영향 없음
+- **U4. 연장 ∥ 만료 시 응답** → 보완 2-2로 해소: 원래 job 만료와 연장 권한 확보는 행 단위로 상호 배제되므로, 연장이 권한을 확보했으면 원래 job은 만료시키지 못함. lock이 이미 없을 때(EXPIRE=0)는 400을 응답하고 `_ext` job이 만료 처리 (AC25-d)
 - **U5. 테스트 시간**: 20회 × 6 시나리오. 개별 단계는 빠르지만 WSL 메모리 경합 시 기존 `beforeAll` 5초 타임아웃 이력이 있다(progress 07-17/07-18). 새 describe에는 넉넉한 timeout(예: 60s)을 명시
 
 ---
@@ -202,7 +210,7 @@ export async function claimExtension(id: string, at: Date): Promise<boolean> // 
 
 1. `reservation.worker.ts` — `expireReservation` 분리만 한다 (동작 동일, 리팩토링). 기존 77개 통과 확인
 2. AC16~AC21 테스트 작성 → 현재 코드에서 실패하는지 확인하고 기록. 재현되지 않으면 spyOn 지연 주입 테스트 추가 (U2)
-3. repository `transitionFromPending` / `claimExtension` 추가
+3. repository `transitionFromPending`(EXPIRED의 `requireNotExtended` 포함) / `claimExtension` 추가. AC21 단언 보강(결정 1)
 4. `expireReservation` → `handleWebhook` → `cancelReservation` → `extendReservation` 순으로 전환. 매 단계 단일 파일 테스트 실행
 5. job 제거 best-effort + 연장 job 별도 jobId(보완 2-1), DB 값 기반 부수효과 적용. AC25 작성 → 통과
 6. AC22~AC24 작성 → 컨트롤러 `:10` 제거 + logger redact + U1=A 구현

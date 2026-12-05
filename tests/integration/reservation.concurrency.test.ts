@@ -442,7 +442,18 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
   await redis.expire(lockKey(zoneId, userId), 55);
   const gapBefore = await invariantGap(zoneId);
 
-  const [a, b] = await Promise.allSettled([sendExtend(id), sendExtend(id)]);
+  // 200 응답이 도착한 시점의 extendedAt을 기록 → 최종 값과 다르면 다른 요청이 한 번 더 기록한 것
+  const extendedAtAt200: (number | null)[] = [];
+  const withSnapshot = (p: ReturnType<typeof sendExtend>) =>
+    p.then(async (res) => {
+      if (res.status === 200) {
+        const r = await prisma.reservation.findUniqueOrThrow({ where: { id } });
+        extendedAtAt200.push(r.extendedAt?.getTime() ?? null);
+      }
+      return res;
+    });
+
+  const [a, b] = await Promise.allSettled([withSnapshot(sendExtend(id)), withSnapshot(sendExtend(id))]);
   const sa = describeOutcome(a, '연장 요청 A', f);
   const sb = describeOutcome(b, '연장 요청 B', f);
   const codes = [sa, sb];
@@ -451,12 +462,22 @@ async function iterExtendVsExtend(zoneId: string): Promise<string[]> {
   if (okCount === 0) f.push(`연장 2건 모두 실패 (${codes.join(', ')})`);
   if (okCount === 1) {
     const other = codes.find((c) => c !== 200);
-    if (other !== 409) f.push(`진 쪽 연장 응답 ${other} (기대 409)`);
+    if (other !== 409 && other !== 400) f.push(`진 쪽 연장 응답 ${other} (기대 409 또는 400)`);
   }
 
   const after = await readState(id, zoneId);
   if (after.status !== 'PENDING') f.push(`최종 상태 ${after.status} (기대 PENDING)`);
   if (!after.extendedAt) f.push('extendedAt 없음');
+
+  // 연장이 한 번만 적용됐는지 직접 확인 (결정 1)
+  const finalExtendedAt = after.extendedAt?.getTime() ?? null;
+  if (extendedAtAt200.some((t) => t !== finalExtendedAt)) f.push('extendedAt이 2회 기록됨');
+  const ttl = await redis.ttl(lockKey(zoneId, userId));
+  if (ttl > 300) f.push(`lock TTL ${ttl}초 (300초 초과 — 두 번 연장됨)`);
+  const extJobs = (await expiryQueue.getDelayed()).filter(
+    (j) => j.data?.reservationId === id && j.id === `expiry_${id}_ext`,
+  );
+  if (extJobs.length !== 1) f.push(`_ext 만료 job ${extJobs.length}개 (기대 1개)`);
   if ((await invariantGap(zoneId)) !== gapBefore) f.push('재고 불변식 깨짐');
   return f;
 }

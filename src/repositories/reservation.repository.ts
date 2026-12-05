@@ -75,12 +75,14 @@ export async function getLockTtl(zoneId: string, userId: string): Promise<number
   return redis.ttl(lockKey(zoneId, userId));
 }
 
+/** lock TTL 재설정. lock이 이미 없으면 false */
 export async function extendLock(
   zoneId: string,
   userId: string,
   ttlSeconds: number,
-): Promise<void> {
-  await redis.expire(lockKey(zoneId, userId), ttlSeconds);
+): Promise<boolean> {
+  const result = await redis.expire(lockKey(zoneId, userId), ttlSeconds);
+  return result === 1;
 }
 
 // ── ConcertZone ──────────────────────────────────────────
@@ -154,6 +156,86 @@ export async function updateReservationStatus(
       ...(extendedAt && { extendedAt }),
     },
   });
+}
+
+// ── 상태 전이 (PENDING일 때만, 조건부 UPDATE로 동시 요청 중 하나만 성공) ──
+
+export type TransitionTarget =
+  /** 결제 확정: Payment DONE + DB 잔량 차감 */
+  | { to: 'CONFIRMED'; paymentKey: string; paidAt: Date }
+  /** 타이머 만료: Payment FAILED. 원래 만료 job은 requireNotExtended=true (연장된 예매는 _ext job만 만료시킴) */
+  | { to: 'EXPIRED'; requireNotExtended: boolean }
+  /** 취소/결제 실패 */
+  | { to: 'CANCELLED'; paymentStatus: 'CANCELLED' | 'FAILED' };
+
+/** 전이에 성공한 예매 (부수효과는 job payload가 아니라 이 DB 값으로 수행) */
+export interface TransitionedReservation {
+  id: string;
+  userId: string;
+  concertZoneId: string;
+  concertId: string;
+  quantity: number;
+}
+
+/**
+ * status가 PENDING일 때만 target 상태로 전이한다.
+ * 예매 상태·결제 상태·(확정 시) DB 잔량 차감을 한 트랜잭션에서 처리한다.
+ * 이미 다른 상태(또는 원래 job인데 연장된 예매)면 아무것도 바꾸지 않고 null을 반환한다.
+ */
+export async function transitionFromPending(
+  id: string,
+  target: TransitionTarget,
+): Promise<TransitionedReservation | null> {
+  return prisma.$transaction(async (tx) => {
+    const where =
+      target.to === 'EXPIRED' && target.requireNotExtended
+        ? { id, status: 'PENDING' as const, extendedAt: null }
+        : { id, status: 'PENDING' as const };
+
+    const { count } = await tx.reservation.updateMany({ where, data: { status: target.to } });
+    if (count === 0) return null;
+
+    // Payment 레코드가 아직 없을 수 있는 구간(createReservation 도중)에서도 실패하지 않도록 updateMany 사용
+    if (target.to === 'CONFIRMED') {
+      await tx.payment.updateMany({
+        where: { reservationId: id },
+        data: { status: 'DONE', paymentKey: target.paymentKey, paidAt: target.paidAt },
+      });
+    } else if (target.to === 'EXPIRED') {
+      await tx.payment.updateMany({ where: { reservationId: id }, data: { status: 'FAILED' } });
+    } else {
+      await tx.payment.updateMany({ where: { reservationId: id }, data: { status: target.paymentStatus } });
+    }
+
+    const reservation = await tx.reservation.findUniqueOrThrow({
+      where: { id },
+      include: { concertZone: { select: { concertId: true } } },
+    });
+
+    if (target.to === 'CONFIRMED') {
+      await tx.concertZone.update({
+        where: { id: reservation.concertZoneId },
+        data: { remainQuantity: { decrement: reservation.quantity } },
+      });
+    }
+
+    return {
+      id: reservation.id,
+      userId: reservation.userId,
+      concertZoneId: reservation.concertZoneId,
+      concertId: reservation.concertZone.concertId,
+      quantity: reservation.quantity,
+    };
+  });
+}
+
+/** 결제 시간 연장 권한 확보: PENDING이고 아직 연장하지 않았을 때만 extendedAt 기록 */
+export async function claimExtension(id: string, at: Date): Promise<boolean> {
+  const { count } = await prisma.reservation.updateMany({
+    where: { id, status: 'PENDING', extendedAt: null },
+    data: { extendedAt: at },
+  });
+  return count === 1;
 }
 
 // ── Payment ──────────────────────────────────────────────

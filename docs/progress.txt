@@ -420,3 +420,15 @@ Known Issues (추후 수정 필요):
          U2(spyOn 지연 주입): 6개 시나리오 모두 Promise.all만으로 재현돼 추가하지 않음.
          전체 스위트: 83개 중 신규 6개 실패(의도된 Red), 기존 77개 통과, 프로세스 정상 종료.
 다음: 3단계(repository 전이 함수) — AC20·AC21 설계 확인 후 진행
+[2026-12-05] 동시성 수정 3단계 완료 (typecheck 통과, 기존 77/77 통과, 신규 6개는 아직 호출부 미전환이라 Red 유지).
+  plan.md: 보완 2-2(원래 job 만료 조건 extendedAt IS NULL, 연장 순서 _ext add → claim → lock 연장 → 원래 job 제거),
+           AC21 기대값 "1건만 200, 나머지 409 또는 400" + 1회 적용 단언, AC25-d 추가
+  repository: transitionFromPending(id, target) — 인터랙티브 트랜잭션 안에서 updateMany(status=PENDING[, extendedAt=null])
+              count=1일 때만 Payment 상태(+확정 시 paymentKey/paidAt)와 확정 시 DB 잔량 차감까지 처리, 전이된 예매(DB 값) 반환
+              claimExtension(id, at) — PENDING & extendedAt null일 때만 extendedAt 기록
+              extendLock — EXPIRE 결과를 boolean으로 반환 (lock 없으면 false)
+  AC21 테스트 보강: extendedAt 1회 기록(200 응답 시점 값 = 최종 값), lock TTL ≤ 300, _ext job 정확히 1개
+    현재 결과 20/20 실패: "연장 2건 모두 200" 20회, "_ext 만료 job 0개" 20회.
+    참고: "extendedAt 2회 기록" 단언은 수정 전 코드에서도 0회 검출 — 두 쓰기가 모두 끝난 뒤 스냅샷을 읽어 값이 같아짐.
+          관찰 기반 단언이라 검출력이 약함. 연장 1회 보장은 "1건만 200" 단언이 실질적으로 담당
+다음: 4단계(expireReservation → handleWebhook → cancelReservation → extendReservation 전환)
